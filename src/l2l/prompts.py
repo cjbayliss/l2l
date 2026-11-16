@@ -464,6 +464,9 @@ target language (or null when unknown), "pronouns" with the pronouns
 and "notes" with a short note translators need to render the entry
 correctly (who or what it is, how it behaves in the story, or how the
 rendering was chosen), or null when nothing needs explaining.
+"translated" must be exactly one rendering: never list alternatives,
+variants, or parenthesized extras; commit to the single best rendering
+and mention any other candidate only inside "notes".
 Output JSON only: no markdown fences, no commentary. The target
 language is named in the user message.
 """
