@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: CC0-1.0
+
 import json
 from itertools import chain, zip_longest
 

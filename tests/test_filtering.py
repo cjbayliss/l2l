@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: CC0-1.0
+
 import re
 
 from l2l.config.parsing import parse_filter_table

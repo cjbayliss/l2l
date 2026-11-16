@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: CC0-1.0
+
 from l2l.errors import BudgetError, ConfigError, HttpError, describe, fail_http
 from l2l.http import plan_backoff, retry_delay, transient
 

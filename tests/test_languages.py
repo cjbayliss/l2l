@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: CC0-1.0
+
 from l2l.languages import (
     expected_source_scripts,
     expected_target_scripts,

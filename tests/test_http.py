@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: CC0-1.0
+
 import json
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast, final

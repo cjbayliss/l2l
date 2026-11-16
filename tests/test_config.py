@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: CC0-1.0
+
 from dataclasses import replace
 from types import MappingProxyType
 lazy from collections.abc import Mapping

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: CC0-1.0
+
 from typing import TYPE_CHECKING, final
 lazy from collections.abc import Callable
 

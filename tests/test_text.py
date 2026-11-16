@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: CC0-1.0
+
 import pytest
 
 from l2l.http import build_chat_payload
