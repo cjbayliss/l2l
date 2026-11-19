@@ -125,6 +125,7 @@ from l2l.plans import (
 from l2l.prompts import (
     ParagraphToleranceDisabled,
     ParagraphToleranceWithin,
+    glossary_extraction_instruction_with,
     instruction_with_parsed_languages,
 )
 from l2l.settings import (
@@ -1185,7 +1186,9 @@ def run_update_glossary_once(
         return io_map(
             chat(
                 run_context,
-                pass_definition.instruction,
+                glossary_extraction_instruction_with(
+                    pass_definition.instruction, state.text, pass_definition.target
+                ),
                 extraction_user_message(target_language, state.text),
                 model,
                 parameters,

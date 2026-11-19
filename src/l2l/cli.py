@@ -91,6 +91,7 @@ from l2l.monads import (
     result_map,
 )
 from l2l.pipeline import run_pipeline
+from l2l.prompts import glossary_extraction_instruction_with
 from l2l.report import plan_report, setup_report, setup_warnings
 from l2l.settings import Setup, build_settings
 from l2l.text import Translated, Usage
@@ -1109,7 +1110,11 @@ def extract_glossary_program(
             run_context.console,
             chat(
                 run_context,
-                run_context.settings.glossary_extraction_instruction,
+                glossary_extraction_instruction_with(
+                    run_context.settings.glossary_extraction_instruction,
+                    text,
+                    setup.target,
+                ),
                 extraction_user_message(
                     setup.target.text,
                     text,

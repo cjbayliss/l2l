@@ -13,7 +13,11 @@ from l2l.config.resolution import (
     finalize_passes,
     selected_pass_roles,
 )
-from l2l.languages import parse_source_language, parse_target_language
+from l2l.languages import (
+    parse_source_language,
+    parse_target_language,
+    target_language_scripts,
+)
 from l2l.monads import Ok
 from l2l.prompts import (
     ANALYSER_HEADINGS,
@@ -41,6 +45,8 @@ from l2l.prompts import (
     PromptSections,
     StylePolicy,
     formality_guidance_text,
+    glossary_extraction_instruction_with,
+    glossary_rendering_guidance_text,
     honorifics_guidance_text,
     instruction_with_parsed_languages,
     paragraph_rule_text,
@@ -58,6 +64,7 @@ from l2l.settings import (
     PassMode,
     build_settings,
 )
+from l2l.text import dominant_script
 
 FINALIZE_CONFIG: Final = Config("u", "k", "m", 1.0, 100, {})
 
@@ -139,6 +146,39 @@ def test_dedicated_template_instructions_use_the_shared_constants() -> None:
         GLOSSARY_EXTRACTION_INSTRUCTION_TEXT
     )
     assert settings.ascii_fix_instruction == ASCII_FIX_INSTRUCTION_TEXT
+
+
+def test_glossary_rendering_guidance_follows_source_and_target_scripts() -> None:
+    def guidance(text: str, target_language: str) -> str:
+        return glossary_rendering_guidance_text(
+            dominant_script(text),
+            target_language_scripts(parse_target_language(target_language)),
+        )
+
+    assert guidance("你好南京大观园。", "French") != ""
+    assert guidance("你好南京大观园。", "Chinese") == ""
+    assert guidance("你好南京大观园。", "Japanese") == ""
+    assert guidance("Hello, Nanjing.", "French") == ""
+    assert guidance("你好南京大观园。", "Russian") == ""
+
+
+def test_glossary_extraction_instruction_joins_script_guidance() -> None:
+    settings = build_settings()
+    rendered = glossary_extraction_instruction_with(
+        settings.glossary_extraction_instruction,
+        "你好南京大观园。",
+        parse_target_language("French"),
+    )
+    assert rendered.startswith(settings.glossary_extraction_instruction)
+    assert rendered != settings.glossary_extraction_instruction
+    assert (
+        glossary_extraction_instruction_with(
+            settings.glossary_extraction_instruction,
+            "Hello, Nanjing.",
+            parse_target_language("French"),
+        )
+        == settings.glossary_extraction_instruction
+    )
 
 
 def test_rendered_instruction_has_no_padding_or_blank_gaps() -> None:

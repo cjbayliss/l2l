@@ -32,6 +32,7 @@ from l2l.effects import FileAgeFailure, FileAgeProblem, FileDisappeared
 from l2l.errors import FileError, TranslationError, describe, fail_http
 from l2l.exit_state import ExitKind, ExitState, exit_message_text
 from l2l.monads import IO, Err, Ok, Result, io_pure, io_result
+from l2l.settings import build_settings
 lazy from l2l.json_values import JsonObject
 
 if TYPE_CHECKING:
@@ -1027,6 +1028,10 @@ def test_update_glossary_pass_updates_file_and_flows_into_later_passes(
     assert document[1]["translated"] == "Grand View Garden"
 
     extraction_payload = json.loads(http.requests[0].body)
+    extraction_system = extraction_payload["messages"][0]["content"]
+    extraction_instruction = build_settings().glossary_extraction_instruction
+    assert extraction_system.startswith(extraction_instruction)
+    assert extraction_system != extraction_instruction
     extraction_user = extraction_payload["messages"][1]["content"]
     assert "Target language: French" in extraction_user
     assert "Already known names" not in extraction_user

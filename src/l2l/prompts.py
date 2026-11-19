@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Final, Literal, final, get_args
+from typing import TYPE_CHECKING, Final, Literal, final, get_args
 lazy from collections.abc import Mapping
 
 from l2l.languages import (
@@ -20,6 +20,10 @@ from l2l.languages import (
     target_language_base_code,
     target_language_scripts,
 )
+from l2l.text import KnownScript, dominant_script
+
+if TYPE_CHECKING:
+    from l2l.text import Script
 
 PromptSectionName = Literal[
     "role",
@@ -367,6 +371,34 @@ def target_scripts_guidance_text(target_language: TargetLanguageVerdict) -> str:
     return "Write the translation in the {} script{}.".format(
         scripts_description(scripts),
         "" if len(scripts) == 1 else "s",
+    )
+
+
+GLOSSARY_PINYIN_RENDERING_GUIDANCE_TEXT: Final = (
+    'The source text is Chinese: "translated" holds the Hanyu Pinyin '
+    "romanization with its diacritic tone marks (Guān Yǔ, never Guan Yu)."
+)
+
+
+def glossary_rendering_guidance_text(
+    source_script: Script, target_scripts: tuple[str, ...]
+) -> str:
+    match (source_script, target_scripts):
+        case (KnownScript(code="Hani"), scripts) if "Latn" in scripts:
+            return GLOSSARY_PINYIN_RENDERING_GUIDANCE_TEXT
+
+        case _:
+            return ""
+
+
+def glossary_extraction_instruction_with(
+    instruction: str, text: str, target_language: TargetLanguageVerdict
+) -> str:
+    return joined_fragments(
+        instruction,
+        glossary_rendering_guidance_text(
+            dominant_script(text), target_language_scripts(target_language)
+        ),
     )
 
 
