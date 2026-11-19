@@ -18,9 +18,33 @@ class ExitKind(Enum):
 
 @final
 @dataclass(frozen=True, slots=True)
+class SilentExit:
+    pass
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class ExitMessage:
+    text: str
+
+
+type ExitMessageContent = SilentExit | ExitMessage
+
+
+@final
+@dataclass(frozen=True, slots=True)
 class ExitState:
     kind: ExitKind
-    message: str | None = None
+    message: ExitMessageContent = SilentExit()
+
+
+def exit_message_text(message: ExitMessageContent) -> str:
+    match message:
+        case SilentExit():
+            return ""
+
+        case ExitMessage(text):
+            return text
 
 
 def exit_code(kind: ExitKind) -> int:

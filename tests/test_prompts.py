@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from types import MappingProxyType
+from typing import Final
 
 import pytest
 
@@ -12,6 +13,7 @@ from l2l.config.resolution import (
     finalize_passes,
     selected_pass_roles,
 )
+from l2l.languages import parse_source_language, parse_target_language
 from l2l.monads import Ok
 from l2l.prompts import (
     ANALYSER_HEADINGS,
@@ -33,22 +35,31 @@ from l2l.prompts import (
     REGISTER_FIDELITY_GUIDANCE_TEXTS,
     REVIEWER_SECTIONS,
     TRANSLATOR_SECTIONS,
+    CharacterLimit,
     OutputPolicy,
-    OutputPolicyPatch,
     PassPromptRequest,
     PromptSections,
     StylePolicy,
-    StylePolicyPatch,
     formality_guidance_text,
     honorifics_guidance_text,
-    instruction_with_languages,
+    instruction_with_parsed_languages,
     paragraph_rule_text,
     render_pass_prompt,
     source_preset_guidance_text,
     target_region_guidance_text,
     target_scripts_guidance_text,
 )
-from l2l.settings import UNSET, PassDraft, PassMode, build_settings
+from l2l.settings import (
+    BuiltInInstruction,
+    Config,
+    CustomInstruction,
+    InheritedParagraphs,
+    PassDraft,
+    PassMode,
+    build_settings,
+)
+
+FINALIZE_CONFIG: Final = Config("u", "k", "m", 1.0, 100, {})
 
 
 def translator_request(
@@ -56,8 +67,8 @@ def translator_request(
 ) -> PassPromptRequest:
     return PassPromptRequest(
         role="translator",
-        source_language=source_language,
-        target_language=target_language,
+        source_language=parse_source_language(source_language),
+        target_language=parse_target_language(target_language),
     )
 
 
@@ -66,8 +77,8 @@ def reviewer_request(
 ) -> PassPromptRequest:
     return PassPromptRequest(
         role="reviewer",
-        source_language=source_language,
-        target_language=target_language,
+        source_language=parse_source_language(source_language),
+        target_language=parse_target_language(target_language),
     )
 
 
@@ -76,8 +87,8 @@ def analyser_request(
 ) -> PassPromptRequest:
     return PassPromptRequest(
         role="analyser",
-        source_language=source_language,
-        target_language=target_language,
+        source_language=parse_source_language(source_language),
+        target_language=parse_target_language(target_language),
         output_policy=OutputPolicy(),
     )
 
@@ -94,7 +105,11 @@ def test_translator_prompt_renders_every_built_in_section() -> None:
         if not section_text:
             continue
         assert (
-            instruction_with_languages(section_text, "Chinese", "English")
+            instruction_with_parsed_languages(
+                section_text,
+                parse_source_language("Chinese"),
+                parse_target_language("English"),
+            )
             in rendered.instruction
         )
 
@@ -134,8 +149,10 @@ def test_rendered_instruction_has_no_padding_or_blank_gaps() -> None:
 
 
 def test_unknown_braces_are_left_untouched() -> None:
-    substituted = instruction_with_languages(
-        "Keep {like: this} and {target_language}.", "auto", "English"
+    substituted = instruction_with_parsed_languages(
+        "Keep {like: this} and {target_language}.",
+        parse_source_language("auto"),
+        parse_target_language("English"),
     )
     assert substituted == "Keep {like: this} and English."
 
@@ -152,8 +169,8 @@ def test_paragraph_rule_is_generated_not_static() -> None:
     approximate = render_pass_prompt(
         PassPromptRequest(
             role="translator",
-            source_language="Chinese",
-            target_language="English",
+            source_language=parse_source_language("Chinese"),
+            target_language=parse_target_language("English"),
             output_policy=OutputPolicy(paragraphs="approximate"),
         )
     )
@@ -162,8 +179,8 @@ def test_paragraph_rule_is_generated_not_static() -> None:
     analyser = render_pass_prompt(
         PassPromptRequest(
             role="analyser",
-            source_language="Chinese",
-            target_language="English",
+            source_language=parse_source_language("Chinese"),
+            target_language=parse_target_language("English"),
             output_policy=OutputPolicy(),
         )
     )
@@ -173,25 +190,65 @@ def test_paragraph_rule_is_generated_not_static() -> None:
 
 def legacy_draft() -> PassDraft:
     return PassDraft(
-        "translate", "translate", "Translate to {target_language}.", {}, UNSET, False
+        name="translate",
+        mode="translate",
+        instruction=CustomInstruction("Translate to {target_language}."),
+        parameters={},
+        target=parse_target_language("English"),
     )
 
 
 def omitted_draft(mode: PassMode) -> PassDraft:
-    return PassDraft(mode, mode, None, {}, UNSET, False)
+    return PassDraft(
+        name=mode,
+        mode=mode,
+        instruction=BuiltInInstruction(),
+        parameters={},
+        target=parse_target_language("English"),
+    )
 
 
 def test_selected_pass_roles_across_modes() -> None:
     drafts = (
-        PassDraft("analyse", "analysis", "Analyse.", {}, UNSET, False),
-        PassDraft("glossary", "update_glossary", None, {}, UNSET, False),
-        PassDraft("first", "translate", None, {}, UNSET, False),
-        PassDraft("second", "review", None, {}, UNSET, False),
-        PassDraft("third", "translate", None, {}, UNSET, False),
+        PassDraft(
+            name="analyse",
+            mode="analysis",
+            instruction=CustomInstruction("Analyse."),
+            parameters={},
+            target=parse_target_language("English"),
+        ),
+        PassDraft(
+            name="glossary",
+            mode="update_glossary",
+            instruction=BuiltInInstruction(),
+            parameters={},
+            target=parse_target_language("English"),
+        ),
+        PassDraft(
+            name="first",
+            mode="translate",
+            instruction=BuiltInInstruction(),
+            parameters={},
+            target=parse_target_language("English"),
+        ),
+        PassDraft(
+            name="second",
+            mode="review",
+            instruction=BuiltInInstruction(),
+            parameters={},
+            target=parse_target_language("English"),
+        ),
+        PassDraft(
+            name="third",
+            mode="translate",
+            instruction=BuiltInInstruction(),
+            parameters={},
+            target=parse_target_language("English"),
+        ),
     )
     assert selected_pass_roles(drafts) == (
         "analyser",
-        None,
+        "custom",
         "translator",
         "reviewer",
         "translator",
@@ -202,51 +259,55 @@ def test_explicit_instruction_bytes_pass_through_unchanged() -> None:
     for draft, expected in (
         (legacy_draft(), "Translate to {target_language}."),
         (
-            PassDraft("translate", "translate", "From file.", {}, UNSET, False),
+            PassDraft(
+                name="translate",
+                mode="translate",
+                instruction=CustomInstruction("From file."),
+                parameters={},
+                target=parse_target_language("English"),
+            ),
             "From file.",
         ),
     ):
         result = finalize_pass_draft(
             draft,
-            "translator",
-            "English",
-            "auto",
+            FINALIZE_CONFIG,
+            parse_source_language("auto"),
             {},
-            StylePolicyPatch(),
-            OutputPolicyPatch(),
-            None,
+            StylePolicy(),
+            OutputPolicy(),
+            InheritedParagraphs(),
         )
         assert isinstance(result, Ok)
         assert result.value[0].instruction == expected
-        assert result.value[0].prompt_role is None
+        assert result.value[0].prompt_role == "custom"
 
 
 def test_update_glossary_omitted_instruction_stays_dedicated() -> None:
     result = finalize_pass_draft(
         omitted_draft("update_glossary"),
-        None,
-        "English",
-        "auto",
+        FINALIZE_CONFIG,
+        parse_source_language("auto"),
         {},
-        StylePolicyPatch(),
-        OutputPolicyPatch(),
-        None,
+        StylePolicy(),
+        OutputPolicy(),
+        InheritedParagraphs(),
+        ("glossary.json",),
     )
     assert isinstance(result, Ok)
-    assert result.value[0].instruction == ""
-    assert result.value[0].prompt_role is None
+    assert result.value[0].instruction == GLOSSARY_EXTRACTION_INSTRUCTION_TEXT
+    assert result.value[0].prompt_role == "custom"
 
 
 def test_omitted_text_pass_renders_built_in() -> None:
     result = finalize_pass_draft(
         omitted_draft("translate"),
-        "translator",
-        "English",
-        "Chinese",
+        FINALIZE_CONFIG,
+        parse_source_language("Chinese"),
         {},
-        StylePolicyPatch(),
-        OutputPolicyPatch(),
-        None,
+        StylePolicy(),
+        OutputPolicy(),
+        InheritedParagraphs(),
     )
     assert isinstance(result, Ok)
     finalized = result.value[0]
@@ -265,12 +326,12 @@ def test_review_pass_renders_reviewer_and_later_translate_passes_stay_translator
             omitted_draft("review"),
             omitted_draft("translate"),
         ),
-        "English",
-        "auto",
+        FINALIZE_CONFIG,
+        parse_source_language("auto"),
         {},
-        StylePolicyPatch(),
-        OutputPolicyPatch(),
-        None,
+        StylePolicy(),
+        OutputPolicy(),
+        InheritedParagraphs(),
     )
     assert isinstance(finalized, Ok)
     roles = tuple(definition.prompt_role for definition in finalized.value.passes)
@@ -280,12 +341,12 @@ def test_review_pass_renders_reviewer_and_later_translate_passes_stay_translator
 def test_analysis_without_instruction_renders_the_analyser() -> None:
     result = finalize_passes(
         (omitted_draft("analysis"),),
-        "English",
-        "auto",
+        FINALIZE_CONFIG,
+        parse_source_language("auto"),
         {},
-        StylePolicyPatch(),
-        OutputPolicyPatch(),
-        None,
+        StylePolicy(),
+        OutputPolicy(),
+        InheritedParagraphs(),
     )
     assert isinstance(result, Ok)
     finalized = result.value.passes[0]
@@ -297,12 +358,12 @@ def test_analysis_without_instruction_renders_the_analyser() -> None:
 def test_finalize_passes_renders_every_omitted_text_pass() -> None:
     finalized = finalize_passes(
         (legacy_draft(), omitted_draft("translate")),
-        "English",
-        "auto",
+        FINALIZE_CONFIG,
+        parse_source_language("auto"),
         {},
-        StylePolicyPatch(),
-        OutputPolicyPatch(),
-        None,
+        StylePolicy(),
+        OutputPolicy(),
+        InheritedParagraphs(),
     )
     assert isinstance(finalized, Ok)
     assert finalized.value.passes[0].instruction == "Translate to {target_language}."
@@ -317,36 +378,58 @@ def test_incomplete_section_mappings_are_rejected() -> None:
 
 def test_target_region_guidance_known_bare_and_unknown_regions() -> None:
     labelled_regions = {
-        region: target_region_guidance_text(f"en-{region}")
+        region: target_region_guidance_text(parse_target_language(f"en-{region}"))
         for region in ("AU", "GB", "US")
     }
     assert all(labelled_regions.values())
     assert len(set(labelled_regions.values())) == len(labelled_regions)
-    assert target_region_guidance_text("en") == ""
-    assert target_region_guidance_text("en-XX") == ""
-    assert target_region_guidance_text("Zorblaxian") == ""
-    assert target_region_guidance_text("en-AU") == target_region_guidance_text("en_AU")
-    assert target_region_guidance_text("en-AU") == target_region_guidance_text("EN-AU")
+    assert target_region_guidance_text(parse_target_language("en")) == ""
+    assert target_region_guidance_text(parse_target_language("en-XX")) == ""
+    assert target_region_guidance_text(parse_target_language("Zorblaxian")) == ""
+    assert target_region_guidance_text(
+        parse_target_language("en-AU")
+    ) == target_region_guidance_text(parse_target_language("en_AU"))
+    assert target_region_guidance_text(
+        parse_target_language("en-AU")
+    ) == target_region_guidance_text(parse_target_language("EN-AU"))
 
 
 def test_target_scripts_guidance_only_for_known_scripts() -> None:
-    english_guidance = target_scripts_guidance_text("English")
-    japanese_guidance = target_scripts_guidance_text("Japanese")
+    english_guidance = target_scripts_guidance_text(parse_target_language("English"))
+    japanese_guidance = target_scripts_guidance_text(parse_target_language("Japanese"))
     assert english_guidance
     assert japanese_guidance
     assert english_guidance != japanese_guidance
-    assert target_scripts_guidance_text("Zorblaxian") == ""
+    assert target_scripts_guidance_text(parse_target_language("Zorblaxian")) == ""
 
 
 def test_source_presets_by_base_language() -> None:
-    assert source_preset_guidance_text("Chinese") == CHINESE_SOURCE_GUIDANCE_TEXT
-    assert source_preset_guidance_text("zh-Hant") == CHINESE_SOURCE_GUIDANCE_TEXT
-    assert source_preset_guidance_text("Japanese") == JAPANESE_SOURCE_GUIDANCE_TEXT
-    assert source_preset_guidance_text("ja") == JAPANESE_SOURCE_GUIDANCE_TEXT
-    assert source_preset_guidance_text("French") == GENERIC_SOURCE_GUIDANCE_TEXT
-    assert source_preset_guidance_text("Zorblaxian") == ""
-    assert source_preset_guidance_text("auto") == ""
-    assert source_preset_guidance_text("mixed") == MIXED_SOURCE_GUIDANCE_TEXT
+    assert (
+        source_preset_guidance_text(parse_source_language("Chinese"))
+        == CHINESE_SOURCE_GUIDANCE_TEXT
+    )
+    assert (
+        source_preset_guidance_text(parse_source_language("zh-Hant"))
+        == CHINESE_SOURCE_GUIDANCE_TEXT
+    )
+    assert (
+        source_preset_guidance_text(parse_source_language("Japanese"))
+        == JAPANESE_SOURCE_GUIDANCE_TEXT
+    )
+    assert (
+        source_preset_guidance_text(parse_source_language("ja"))
+        == JAPANESE_SOURCE_GUIDANCE_TEXT
+    )
+    assert (
+        source_preset_guidance_text(parse_source_language("French"))
+        == GENERIC_SOURCE_GUIDANCE_TEXT
+    )
+    assert source_preset_guidance_text(parse_source_language("Zorblaxian")) == ""
+    assert source_preset_guidance_text(parse_source_language("auto")) == ""
+    assert (
+        source_preset_guidance_text(parse_source_language("mixed"))
+        == MIXED_SOURCE_GUIDANCE_TEXT
+    )
     assert "dominant language" in MIXED_SOURCE_GUIDANCE_TEXT
     assert "untranslated" not in MIXED_SOURCE_GUIDANCE_TEXT
 
@@ -354,29 +437,36 @@ def test_source_presets_by_base_language() -> None:
 def test_honorifics_guidance_only_for_japanese_and_korean() -> None:
     keep = StylePolicy()
     assert (
-        honorifics_guidance_text("Japanese", keep) == HONORIFICS_GUIDANCE_TEXTS["keep"]
+        honorifics_guidance_text(parse_source_language("Japanese"), keep)
+        == HONORIFICS_GUIDANCE_TEXTS["keep"]
     )
-    assert honorifics_guidance_text("Korean", keep) != ""
-    assert honorifics_guidance_text("Chinese", keep) == ""
-    assert honorifics_guidance_text("auto", keep) == ""
+    assert honorifics_guidance_text(parse_source_language("Korean"), keep) != ""
+    assert honorifics_guidance_text(parse_source_language("Chinese"), keep) == ""
+    assert honorifics_guidance_text(parse_source_language("auto"), keep) == ""
     drop = replace(keep, honorifics="drop")
     titles = replace(keep, honorifics="titles")
-    assert honorifics_guidance_text("ja", drop) == HONORIFICS_GUIDANCE_TEXTS["drop"]
-    assert honorifics_guidance_text("ja", titles) == HONORIFICS_GUIDANCE_TEXTS["titles"]
+    assert (
+        honorifics_guidance_text(parse_source_language("ja"), drop)
+        == HONORIFICS_GUIDANCE_TEXTS["drop"]
+    )
+    assert (
+        honorifics_guidance_text(parse_source_language("ja"), titles)
+        == HONORIFICS_GUIDANCE_TEXTS["titles"]
+    )
 
 
 def test_formality_guidance_table_and_fallback() -> None:
     preserve = StylePolicy()
-    assert formality_guidance_text("Japanese", preserve) == ""
+    assert formality_guidance_text(parse_target_language("Japanese"), preserve) == ""
     formal_guidance = {
         language: formality_guidance_text(
-            language, replace(preserve, formality="formal")
+            parse_target_language(language), replace(preserve, formality="formal")
         )
         for language in ("ja", "fr", "de", "es", "en")
     }
     informal_guidance = {
         language: formality_guidance_text(
-            language, replace(preserve, formality="informal")
+            parse_target_language(language), replace(preserve, formality="informal")
         )
         for language in ("ja", "fr", "de", "es", "ru")
     }
@@ -386,7 +476,8 @@ def test_formality_guidance_table_and_fallback() -> None:
     assert len(set(informal_guidance.values())) == len(informal_guidance)
     unknown_formal = replace(preserve, formality="formal")
     assert (
-        formality_guidance_text("Zorblaxian", unknown_formal) == formal_guidance["en"]
+        formality_guidance_text(parse_target_language("Zorblaxian"), unknown_formal)
+        == formal_guidance["en"]
     )
 
 
@@ -419,8 +510,8 @@ def test_generated_guidance_survives_section_overrides() -> None:
     rendered = render_pass_prompt(
         PassPromptRequest(
             role="reviewer",
-            source_language="Japanese",
-            target_language="en-AU",
+            source_language=parse_source_language("Japanese"),
+            target_language=parse_target_language("en-AU"),
             style_policy=StylePolicy(formality="formal"),
             overrides=MappingProxyType(
                 {
@@ -454,9 +545,11 @@ def test_generated_guidance_survives_section_overrides() -> None:
 def test_generated_output_rules_survive_section_overrides() -> None:
     request = PassPromptRequest(
         role="translator",
-        source_language="Chinese",
-        target_language="English",
-        output_policy=OutputPolicy(paragraphs="approximate", maximum_characters=50),
+        source_language=parse_source_language("Chinese"),
+        target_language=parse_target_language("English"),
+        output_policy=OutputPolicy(
+            paragraphs="approximate", maximum_characters=CharacterLimit(50)
+        ),
         overrides={"output_rules": "Reply with the translation only."},
     )
     rendered = render_pass_prompt(request)
@@ -471,9 +564,11 @@ def test_output_policy_rules_render_into_the_prompt() -> None:
     rendered = render_pass_prompt(
         PassPromptRequest(
             role="translator",
-            source_language="Chinese",
-            target_language="English",
-            output_policy=OutputPolicy(paragraphs="approximate", maximum_characters=30),
+            source_language=parse_source_language("Chinese"),
+            target_language=parse_target_language("English"),
+            output_policy=OutputPolicy(
+                paragraphs="approximate", maximum_characters=CharacterLimit(30)
+            ),
         )
     )
     assert APPROXIMATE_PARAGRAPH_RULE_TEXT in rendered.instruction

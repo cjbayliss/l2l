@@ -7,9 +7,12 @@ from l2l.errors import (
     ConfigError,
     FilterError,
     HttpError,
+    HttpStatusError,
     InvalidOutputError,
     MissingSettings,
+    NamedProvider,
     PassError,
+    ProviderNotReported,
     TranslationError,
     UnitError,
     UntranslatedError,
@@ -20,6 +23,7 @@ from l2l.errors import (
     fail_config,
     fail_filter,
     fail_http,
+    fail_http_status,
     fail_invalid_output,
     fail_missing_settings,
     fail_pass,
@@ -51,7 +55,7 @@ def test_describe_filter_error() -> None:
 
 def test_describe_http_and_budget_errors() -> None:
     descriptions = {
-        describe(HttpError("status", "bad request", 400)): "HTTP 400",
+        describe(HttpStatusError("bad request", 400)): "HTTP 400",
         describe(HttpError("unreachable", "connection reset")): "could not reach",
         describe(HttpError("stream", "rate limited")): "stream error",
         describe(HttpError("interrupted", "timed out")): "interrupted",
@@ -81,6 +85,16 @@ def test_nested_errors_keep_their_context() -> None:
     assert isinstance(wrapped, PassError)
     assert "pass [prep] failed" in describe(wrapped)
     assert "failed on unit 1" in describe(wrapped)
+
+
+def test_describe_handles_deeply_nested_errors() -> None:
+    error: TranslationError = ConfigError("bad")
+    for _ in range(2_000):
+        error = PassError("translate", error)
+
+    description = describe(error)
+    assert description.count("pass [translate] failed") == 2_000
+    assert description.endswith("l2l: bad")
 
 
 def test_describe_ascii_untranslated_and_invalid_output() -> None:
@@ -115,10 +129,32 @@ def test_describe_ascii_untranslated_and_invalid_output() -> None:
 
 
 def test_constructors_build_expected_variants() -> None:
-    assert fail_http("status", "nope", 500).error == HttpError("status", "nope", 500)
+    assert fail_http_status("nope", 500).error == HttpStatusError("nope", 500)
     assert fail_pass("p", fail_config("x").error).error == PassError(
         "p", ConfigError("x")
     )
     assert fail_unit("p", 3, fail_config("x").error).error == UnitError(
         "p", 3, ConfigError("x")
     )
+
+
+def test_fail_http_parses_the_provider_name_from_the_detail() -> None:
+    detail = (
+        '{"error":{"message":"Provider returned error","metadata":'
+        '{"raw":"rate-limited","provider_name":"Modal"}}}'
+    )
+    failure = fail_http_status(detail, 429).error
+    assert isinstance(failure, HttpStatusError)
+    assert failure.provider_name == NamedProvider("Modal")
+
+    unnamed = fail_http_status("slow down", 429).error
+    assert isinstance(unnamed, HttpStatusError)
+    assert unnamed.provider_name == ProviderNotReported()
+
+    explicit = fail_http(
+        "unreachable",
+        '{"provider_name":"Modal"}',
+        provider_name=NamedProvider("DeepInfra"),
+    ).error
+    assert isinstance(explicit, HttpError)
+    assert explicit.provider_name == NamedProvider("DeepInfra")

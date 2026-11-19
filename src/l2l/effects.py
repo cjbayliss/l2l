@@ -14,22 +14,24 @@ import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
-from typing import Final, TextIO, final
+from typing import Final, Protocol, TextIO, final
 
 from l2l.errors import (
+    FileError,
     TranslationError,
     fail_config,
     fail_file_error,
     fail_filter,
 )
-from l2l.json_values import JsonObject, JsonValue, is_json_object
+from l2l.json_values import (
+    JsonObject,
+    JsonValue,
+    is_json_object,
+    is_json_value,
+)
 from l2l.monads import (
     IO,
-    NOTHING,
     Err,
-    Just,
-    Maybe,
-    Nothing,
     Ok,
     Result,
     io_and_then,
@@ -39,15 +41,15 @@ from l2l.monads import (
 from l2l.text import cache_path
 
 Clock = Callable[[], float]
-Sleep = Callable[[float], None]
+Sleep = Callable[[float], IO[None]]
 
 
 def now(clock: Clock) -> IO[float]:
     return IO(clock)
 
 
-def time_sleep(seconds: float) -> None:
-    time.sleep(seconds)
+def time_sleep(seconds: float) -> IO[None]:
+    return IO(lambda: time.sleep(seconds))
 
 
 def read_stdin(stream: TextIO) -> IO[str]:
@@ -75,11 +77,17 @@ def current_working_directory() -> IO[str]:
     return IO(os.getcwd)
 
 
-def stream_isatty(stream: TextIO) -> IO[bool]:
+class TtyStream(Protocol):
+    def isatty(self) -> bool: ...
+
+
+def stream_isatty(stream: TtyStream) -> IO[bool]:
     def thunk() -> bool:
         try:
             return bool(stream.isatty())
         except AttributeError, OSError, ValueError:
+            # streams that cannot report TTY status (closed or wrapped) are
+            # treated as non-interactive
             return False
 
     return IO(thunk)
@@ -157,11 +165,14 @@ def load_json(path: str, description: str) -> IO[Result[JsonValue, TranslationEr
     def thunk() -> Result[JsonValue, TranslationError]:
         try:
             with open(path, encoding="utf-8") as handle:
-                loaded: JsonValue = json.loads(handle.read())
+                loaded = json.loads(handle.read())
         except OSError as error:
             return fail_file_error(path, "read " + description, str(error))
         except json.JSONDecodeError as error:
             return fail_config(f"cannot parse {description} {path}: {error}")
+
+        if not is_json_value(loaded):
+            return fail_config(f"{description} {path} must contain only JSON values")
 
         return Ok(loaded)
 
@@ -223,13 +234,23 @@ def run_filter_script(
     return IO(thunk)
 
 
-def cache_read(cache_directory: str, key: str) -> IO[Maybe[str]]:
-    def thunk() -> Maybe[str]:
+@final
+@dataclass(frozen=True, slots=True)
+class CacheMiss:
+    # An ordinary, expected miss is a normal outcome, not a failure and not a
+    # fabricated hit; the caller decides to recompute.
+    pass
+
+
+def cache_read(cache_directory: str, key: str) -> IO[Result[str, CacheMiss]]:
+    def thunk() -> Result[str, CacheMiss]:
         try:
             with open(cache_path(cache_directory, key), encoding="utf-8") as handle:
-                return Just(handle.read())
+                return Ok(handle.read())
         except OSError:
-            return NOTHING
+            # An unreadable entry is treated as a miss: the cache is
+            # disposable and translation recomputes either way.
+            return Err(CacheMiss())
 
     return IO(thunk)
 
@@ -287,7 +308,7 @@ def _no_close() -> None:
 @final
 @dataclass(frozen=True, slots=True)
 class RunLog:
-    path: Maybe[str]
+    path: str
     clock: Clock
     append: Callable[[str], None] = _no_append
     close: Callable[[], None] = _no_close
@@ -311,6 +332,8 @@ def open_run_log(cache_directory: str, clock: Clock) -> IO[RunLog]:
         # lifetime.
         handle = open(path, "a", encoding="utf-8")  # noqa: SIM115
 
+        # The run log is best-effort diagnostics: a failed write must never
+        # abort the translation it only observes.
         def append(content: str) -> None:
             with contextlib.suppress(OSError, ValueError):
                 handle.write(content)
@@ -319,9 +342,13 @@ def open_run_log(cache_directory: str, clock: Clock) -> IO[RunLog]:
             with contextlib.suppress(OSError):
                 handle.close()
 
-        return RunLog(path=Just(path), clock=clock, append=append, close=close)
+        return RunLog(path=path, clock=clock, append=append, close=close)
 
     return IO(thunk)
+
+
+def disabled_run_log(clock: Clock) -> RunLog:
+    return RunLog("", clock)
 
 
 def close_run_log(log: RunLog) -> IO[None]:
@@ -333,9 +360,6 @@ def close_run_log(log: RunLog) -> IO[None]:
 
 def run_log_write(log: RunLog, content: str) -> IO[None]:
     def thunk() -> None:
-        if isinstance(log.path, Nothing):
-            return
-
         log.append(content)
 
     return IO(thunk)
@@ -408,6 +432,24 @@ def run_log_paths(
 SECONDS_PER_DAY: Final = 86400.0
 
 
+@final
+@dataclass(frozen=True, slots=True)
+class FileDisappeared:
+    # A vanished file is not an error — there is nothing left to remove.
+    pass
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class FileAgeProblem:
+    # A real age-reading error must surface instead of masquerading as a
+    # disappeared file.
+    error: TranslationError
+
+
+type FileAgeFailure = FileDisappeared | FileAgeProblem
+
+
 def count_removed_file(
     count: int, removal: Result[bool, TranslationError]
 ) -> Result[int, TranslationError]:
@@ -423,26 +465,31 @@ def remove_file_if_older(
     path: str, now_value: float, horizon: float
 ) -> IO[Result[bool, TranslationError]]:
     def decide(
-        aged: Result[float, TranslationError],
+        aged: Result[float, FileAgeFailure],
     ) -> IO[Result[bool, TranslationError]]:
         match aged:
-            case Err(error):
-                return io_result(Err(error))
-
             case Ok(age):
                 return io_result(Ok(False)) if age <= horizon else remove_file(path)
+
+            case Err(failure):
+                match failure:
+                    case FileDisappeared():
+                        return io_result(Ok(False))
+
+                    case FileAgeProblem(error):
+                        return io_result(Err(error))
 
     return io_bind(file_age(path, now_value), decide)
 
 
-def file_age(path: str, now_value: float) -> IO[Result[float, TranslationError]]:
-    def thunk() -> Result[float, TranslationError]:
+def file_age(path: str, now_value: float) -> IO[Result[float, FileAgeFailure]]:
+    def thunk() -> Result[float, FileAgeFailure]:
         try:
             return Ok(max(now_value - os.path.getmtime(path), 0.0))
         except FileNotFoundError:
-            return Ok(0.0)
+            return Err(FileDisappeared())
         except OSError as error:
-            return fail_file_error(path, "read the age of", str(error))
+            return Err(FileAgeProblem(FileError(path, "read the age of", str(error))))
 
     return IO(thunk)
 
@@ -532,7 +579,7 @@ def entry_paths(directory: str) -> IO[tuple[str, ...]]:
     def thunk() -> tuple[str, ...]:
         try:
             entries = tuple(os.scandir(directory))
-        except OSError:
+        except FileNotFoundError:
             return ()
 
         return tuple(entry.path for entry in entries if entry.is_file())
@@ -549,9 +596,11 @@ class ProcessResult:
 
 
 def run_process(
-    command: tuple[str, ...], stdin_text: str, working_directory: str | None
+    command: tuple[str, ...], stdin_text: str, working_directory: str
 ) -> IO[ProcessResult]:
     def thunk() -> ProcessResult:
+        # subprocess requires a concrete directory; an empty working
+        # directory selects the current one inside the adapter only
         # The command comes from the project's own pass configuration, never
         # from untrusted input, and shell=False is the injection-safe form.
         completed = subprocess.run(  # noqa: S603
@@ -560,7 +609,7 @@ def run_process(
             capture_output=True,
             encoding="utf-8",
             errors="replace",
-            cwd=working_directory,
+            cwd=working_directory or os.getcwd(),
             check=False,
         )
         return ProcessResult(completed.returncode, completed.stdout, completed.stderr)

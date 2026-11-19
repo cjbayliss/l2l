@@ -5,12 +5,10 @@ from __future__ import annotations
 from functools import partial
 lazy from collections.abc import Callable
 
-from l2l.effects import cache_read, cache_write
+from l2l.effects import CacheMiss, cache_read, cache_write
 from l2l.monads import (
     IO,
-    NOTHING,
-    Just,
-    Maybe,
+    Err,
     Ok,
     Result,
     io_and_then,
@@ -18,61 +16,125 @@ from l2l.monads import (
     io_map,
     io_pure,
     io_result,
+    result_bind,
+    result_map,
 )
-from l2l.text import Translated, Usage
-lazy from l2l.context import Context
+from l2l.text import (
+    Translated,
+    UnvalidatedOutput,
+    Usage,
+    ValidatedOutput,
+)
+lazy from l2l.context import CacheDisabled, Context, DirectoryCache
 lazy from l2l.errors import TranslationError
 
 
-def always_acceptable(_: str) -> bool:
-    return True
+def parse_non_empty_text(text: str) -> Result[str, CacheMiss]:
+    return Ok(text) if text.strip() else Err(CacheMiss())
 
 
-def non_empty(text: str) -> bool:
-    return bool(text.strip())
+def parse_raw_text(text: str) -> Result[str, CacheMiss]:
+    return Ok(text)
 
 
-def cache_lookup(
+def cache_lookup[T](
     run_context: Context,
     key: str,
-    acceptable: Callable[[str], bool] = always_acceptable,
-) -> IO[Maybe[str]]:
-    def checked(cached: Maybe[str]) -> Maybe[str]:
-        return (
-            cached if isinstance(cached, Just) and acceptable(cached.value) else NOTHING
-        )
+    parse: Callable[[str], Result[T, CacheMiss]],
+) -> IO[Result[T, CacheMiss]]:
+    match run_context.cache:
+        case CacheDisabled():
+            return io_result(Err(CacheMiss()))
 
-    if not run_context.use_cache:
-        return io_pure(NOTHING)
+        case DirectoryCache(directory):
 
-    return io_map(cache_read(run_context.cache_directory, key), checked)
+            def parsed(cached: Result[str, CacheMiss]) -> Result[T, CacheMiss]:
+                return result_bind(cached, parse)
+
+            return io_map(cache_read(directory, key), parsed)
 
 
 def cache_store(run_context: Context, key: str, value: str) -> IO[None]:
-    if not run_context.use_cache:
-        return io_pure(None)
+    match run_context.cache:
+        case CacheDisabled():
+            return io_pure(None)
 
-    return io_and_then(
-        cache_write(run_context.cache_directory, key, value), io_pure(None)
-    )
+        case DirectoryCache(directory):
+            # The cache is disposable: a failed write must not fail the run,
+            # the next lookup simply recomputes.
+            return io_and_then(cache_write(directory, key, value), io_pure(None))
 
 
-def store_translation(
+def store_result[T](
     run_context: Context,
     key: str,
-    result: Result[Translated, TranslationError],
-    acceptable: Callable[[str], bool],
-) -> IO[Result[Translated, TranslationError]]:
-    if (
-        isinstance(result, Ok)
-        and result.value.validated
-        and acceptable(result.value.text)
-    ):
-        return io_and_then(
-            cache_store(run_context, key, result.value.text), io_pure(result)
+    result: Result[T, TranslationError],
+    storable_text: Callable[[T], Result[str, CacheMiss]],
+) -> IO[Result[T, TranslationError]]:
+    def stored(text: str) -> IO[Result[T, TranslationError]]:
+        return io_and_then(cache_store(run_context, key, text), io_pure(result))
+
+    match result:
+        case Ok(value):
+            match storable_text(value):
+                case Ok(text):
+                    return stored(text)
+
+                case _:
+                    return io_result(result)
+
+        case _:
+            return io_result(result)
+
+
+def cached_result[T](
+    run_context: Context,
+    key: str,
+    compute: Callable[[], IO[Result[T, TranslationError]]],
+    hit_log: IO[None],
+    parse_cached: Callable[[str], Result[T, CacheMiss]],
+    storable_text: Callable[[T], Result[str, CacheMiss]],
+) -> IO[Result[T, TranslationError]]:
+    def compute_and_store() -> IO[Result[T, TranslationError]]:
+        return io_bind(
+            compute(),
+            partial(store_result, run_context, key, storable_text=storable_text),
         )
 
-    return io_result(result)
+    def use_cached(cached: Result[T, CacheMiss]) -> IO[Result[T, TranslationError]]:
+        match cached:
+            case Ok(value):
+                return io_and_then(hit_log, io_pure(Ok(value)))
+
+            case _:
+                return compute_and_store()
+
+    return io_bind(cache_lookup(run_context, key, parse_cached), use_cached)
+
+
+def parse_validated_translation(
+    usage: Usage,
+) -> Callable[[str], Result[Translated, CacheMiss]]:
+    def parse(text: str) -> Result[Translated, CacheMiss]:
+        return result_map(
+            parse_non_empty_text(text), lambda parsed: Translated(parsed, usage)
+        )
+
+    return parse
+
+
+def storable_translated_text(
+    parse: Callable[[str], Result[Translated, CacheMiss]],
+) -> Callable[[Translated], Result[str, CacheMiss]]:
+    def storable_text(translated: Translated) -> Result[str, CacheMiss]:
+        match translated.verdict:
+            case ValidatedOutput():
+                return result_map(parse(translated.text), lambda parsed: parsed.text)
+
+            case UnvalidatedOutput():
+                return Err(CacheMiss())
+
+    return storable_text
 
 
 def cached_translation(
@@ -81,18 +143,13 @@ def cached_translation(
     usage: Usage,
     compute: Callable[[], IO[Result[Translated, TranslationError]]],
     hit_log: IO[None],
-    acceptable: Callable[[str], bool] = always_acceptable,
+    parse: Callable[[str], Result[Translated, CacheMiss]],
 ) -> IO[Result[Translated, TranslationError]]:
-    def compute_and_store() -> IO[Result[Translated, TranslationError]]:
-        return io_bind(
-            compute(),
-            partial(store_translation, run_context, key, acceptable=acceptable),
-        )
-
-    def use_cached(cached: Maybe[str]) -> IO[Result[Translated, TranslationError]]:
-        if isinstance(cached, Just):
-            return io_and_then(hit_log, io_pure(Ok(Translated(cached.value, usage))))
-
-        return compute_and_store()
-
-    return io_bind(cache_lookup(run_context, key, acceptable), use_cached)
+    return cached_result(
+        run_context,
+        key,
+        compute=compute,
+        hit_log=hit_log,
+        parse_cached=parse,
+        storable_text=storable_translated_text(parse),
+    )

@@ -2,14 +2,18 @@
 
 import os
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import TextIO, cast, final
+from typing import Final, NoReturn, final
 lazy from pathlib import Path
 
 lazy import pytest
 
 from l2l import effects
 from l2l.effects import (
+    CacheMiss,
+    FileAgeProblem,
+    FileDisappeared,
     append_text_file,
     cache_entry_paths,
     cache_read,
@@ -23,6 +27,7 @@ from l2l.effects import (
     path_is_directory,
     read_text_file,
     remove_file,
+    remove_file_if_older,
     replace_file,
     resolve_cache_directory,
     run_filter_script,
@@ -33,10 +38,10 @@ from l2l.effects import (
     write_text_file,
 )
 from l2l.errors import FileError, FilterError, describe
-from l2l.monads import NOTHING, Err, Just, Ok
+from l2l.monads import Err, Ok
 from l2l.text import cache_path
 
-WRITER_COUNT_FOR_RACE_TEST = 16
+WRITER_COUNT_FOR_RACE_TEST: Final = 16
 
 
 def test_stream_isatty_handles_errors() -> None:
@@ -45,7 +50,7 @@ def test_stream_isatty_handles_errors() -> None:
         def isatty(self) -> bool:
             raise OSError("closed")
 
-    assert stream_isatty(cast("TextIO", Raising())).run() is False
+    assert stream_isatty(Raising()).run() is False
 
 
 def test_file_readers_report_directory_failures(tmp_path: Path) -> None:
@@ -96,8 +101,8 @@ def test_resolve_cache_directory_and_user_config_path(tmp_path: Path) -> None:
 
 def test_cache_write_and_read_roundtrip(tmp_path: Path) -> None:
     assert cache_write(str(tmp_path), "key1", "value").run() is True
-    assert cache_read(str(tmp_path), "key1").run() == Just("value")
-    assert cache_read(str(tmp_path), "nope").run() == NOTHING
+    assert cache_read(str(tmp_path), "key1").run() == Ok("value")
+    assert cache_read(str(tmp_path), "nope").run() == Err(CacheMiss())
 
 
 def test_concurrent_cache_writes_to_the_same_key_all_succeed(tmp_path: Path) -> None:
@@ -114,7 +119,7 @@ def test_concurrent_cache_writes_to_the_same_key_all_succeed(tmp_path: Path) -> 
 
     assert outcomes == (True,) * WRITER_COUNT_FOR_RACE_TEST
     stored = cache_read(cache_directory, "shared-key").run()
-    assert isinstance(stored, Just)
+    assert isinstance(stored, Ok)
     assert stored.value in written_values
     assert cache_entry_paths(cache_directory).run() == Ok(
         (cache_path(cache_directory, "shared-key"),)
@@ -143,7 +148,7 @@ def test_cache_entry_paths_includes_tmp_orphans(tmp_path: Path) -> None:
 def test_cache_entry_paths_reports_scan_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def refuse(directory: str) -> object:
+    def refuse(directory: str) -> NoReturn:
         raise PermissionError(13, "Permission denied")
 
     monkeypatch.setattr(os, "scandir", refuse)
@@ -169,7 +174,7 @@ def test_run_log_paths_tolerates_missing_directories_and_lists_logs(
 def test_file_age_and_removal_report_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert file_age("absent/path", 100.0).run() == Ok(0.0)
+    assert file_age("absent/path", 100.0).run() == Err(FileDisappeared())
     assert remove_file("absent/path").run() == Ok(False)
 
     entry = tmp_path / "key.txt"
@@ -186,9 +191,31 @@ def test_file_age_and_removal_report_failures(
     age = file_age("some/path", 100.0).run()
     removed = remove_file(str(entry)).run()
     assert isinstance(age, Err)
-    assert "could not read the age of" in describe(age.error)
+    assert isinstance(age.error, FileAgeProblem)
+    assert "could not read the age of" in describe(age.error.error)
     assert isinstance(removed, Err)
     assert "could not remove" in describe(removed.error)
+
+
+def test_remove_file_if_older_treats_disappearance_as_no_removal(
+    tmp_path: Path,
+) -> None:
+    entry = tmp_path / "stale.txt"
+    entry.write_text("old", encoding="utf-8")
+    stale_time = time.time() - 30 * 86400
+    os.utime(entry, (stale_time, stale_time))
+
+    assert remove_file_if_older(str(entry), time.time(), 7 * 86400).run() == Ok(True)
+    assert not entry.exists()
+
+    fresh = tmp_path / "fresh.txt"
+    fresh.write_text("new", encoding="utf-8")
+    assert remove_file_if_older(str(fresh), time.time(), 7 * 86400).run() == Ok(False)
+    assert fresh.exists()
+
+    assert remove_file_if_older(
+        str(tmp_path / "vanished.txt"), time.time(), 7 * 86400
+    ).run() == Ok(False)
 
 
 def test_ensure_directory_creates_nested_directories(tmp_path: Path) -> None:

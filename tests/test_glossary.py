@@ -7,7 +7,12 @@ import pytest
 from l2l.errors import GlossaryReplyError, describe
 from l2l.glossary import (
     GLOSSARY_ENTRY_TYPES,
+    AllGlossaryTypes,
     GlossaryEntry,
+    MissingGlossaryText,
+    SelectedGlossaryTypes,
+    SubstitutableGlossaryEntry,
+    SuppliedGlossaryText,
     entries_to_json_text,
     extraction_user_message,
     glossary_response_format,
@@ -59,30 +64,40 @@ def test_parse_glossary_document_normalizes_entries() -> None:
             },
             {"original": "金陵", "translated": "Nanjing", "type": "place"},
             {"original": "拳法"},
-            {
-                "original": "南京",
-                "translated": "   ",
-                "pronouns": "",
-                "type": "other",
-            },
         ],
     )
     assert isinstance(result, Ok)
     assert result.value == (
         GlossaryEntry(
             original="林黛玉",
-            translated="Lin Daiyu",
-            pronouns="she/her",
+            translated=SuppliedGlossaryText("Lin Daiyu"),
+            pronouns=SuppliedGlossaryText("she/her"),
             type="character",
-            notes="protagonist of the story",
+            notes=SuppliedGlossaryText("protagonist of the story"),
         ),
         GlossaryEntry(
-            original="金陵", translated="Nanjing", pronouns=None, type="place"
+            original="金陵",
+            translated=SuppliedGlossaryText("Nanjing"),
+            pronouns=MissingGlossaryText(),
+            type="place",
         ),
-        GlossaryEntry(original="拳法", translated=None, pronouns=None, type="other"),
-        GlossaryEntry(original="南京", translated=None, pronouns=None, type="other"),
+        GlossaryEntry(
+            original="拳法",
+            translated=MissingGlossaryText(),
+            pronouns=MissingGlossaryText(),
+            type="other",
+        ),
     )
     assert parse_glossary_document("g.json", []) == Ok(())
+
+
+def test_supplied_and_missing_glossary_text_remain_distinct() -> None:
+    supplied = entry("南京", "Nanjing")
+    missing = entry("拳法")
+    assert supplied.translated == SuppliedGlossaryText("Nanjing")
+    assert missing.translated == MissingGlossaryText()
+    serialized = json.loads(entries_to_json_text((supplied, missing)))
+    assert [item["translated"] for item in serialized] == ["Nanjing", None]
 
 
 @pytest.mark.parametrize(
@@ -96,14 +111,38 @@ def test_parse_glossary_document_normalizes_entries() -> None:
         ([{"original": "x", "translated": 3}], "invalid value(s) for: translated"),
         ([{"original": "x", "pronouns": 3}], "invalid value(s) for: pronouns"),
         ([{"original": "x", "notes": 3}], "invalid value(s) for: notes"),
+        (
+            [{"original": "x", "pronouns": 3, "notes": 4}],
+            "invalid value(s) for: pronouns, notes",
+        ),
+        (
+            [{"original": "x", "translated": 3, "type": "vehicle"}],
+            "invalid value(s) for: translated",
+        ),
+        (
+            [{"original": "x", "translated": 3, "type": ""}],
+            "invalid value(s) for: translated",
+        ),
     ],
 )
 def test_parse_glossary_document_rejects_invalid_documents(
-    document: object, fragment: str
+    document: JsonValue, fragment: str
 ) -> None:
     result = parse_glossary_document("g.json", document)
     assert isinstance(result, Err)
     assert fragment in describe(result.error)
+
+
+def test_parse_glossary_document_rejects_blank_optional_text() -> None:
+    result = parse_glossary_document(
+        "g.json",
+        [{"original": "拳法", "translated": "  ", "pronouns": "", "notes": None}],
+    )
+    assert isinstance(result, Err)
+    assert (
+        "invalid value(s) for: translated, pronouns; translated, pronouns, and "
+        "notes must be null or a non-blank string" in describe(result.error)
+    )
 
 
 def test_parse_glossary_document_errors_carry_the_file_path() -> None:
@@ -123,7 +162,7 @@ def test_parse_glossary_document_drops_later_duplicate_entries() -> None:
     )
     assert isinstance(result, Ok)
     assert [item.original for item in result.value] == ["南京", "甲"]
-    assert result.value[0].translated == "Nanjing"
+    assert result.value[0].translated == SuppliedGlossaryText("Nanjing")
 
 
 def test_merge_later_entry_replaces_earlier_wholesale() -> None:
@@ -134,8 +173,8 @@ def test_merge_later_entry_replaces_earlier_wholesale() -> None:
         )
     )
     assert [item.original for item in merged] == ["甲", "乙"]
-    assert merged[0].translated == "Aleph"
-    assert merged[1].translated == "Bee"
+    assert merged[0].translated == SuppliedGlossaryText("Aleph")
+    assert merged[1].translated == SuppliedGlossaryText("Bee")
 
 
 def test_render_glossary_block_and_instruction_integration() -> None:
@@ -212,9 +251,11 @@ def test_substitutable_glossary_entries_skips_unrendered_entries() -> None:
         entry("林黛玉", "Lin Daiyu", "she/her", "character"),
         entry("拳法"),
         entry("TCP", "TCP"),
-        entry("金陵", "  ", entry_type="place"),
+        entry("金陵", entry_type="place"),
     )
-    assert substitutable_glossary_entries(entries) == (entries[0],)
+    assert substitutable_glossary_entries(entries) == (
+        SubstitutableGlossaryEntry("林黛玉", "Lin Daiyu"),
+    )
 
 
 def test_substitute_glossary_terms_prefers_longest_original() -> None:
@@ -348,7 +389,7 @@ def test_integrate_glossary_reply_appends_new_entries() -> None:
         "拳法",
         "大观园",
     ]
-    assert merged[0].translated == "Nanjing"
+    assert merged[0].translated == SuppliedGlossaryText("Nanjing")
     assert integrate_glossary_reply(existing, ()) == existing
 
 
@@ -359,11 +400,13 @@ def test_integrate_glossary_reply_filters_by_type() -> None:
         entry("大观园", "Grand View Garden", entry_type="place"),
         entry("拳法", pronouns="it"),
     )
-    merged = integrate_glossary_reply(existing, extracted, ("character",))
-    assert [item.original for item in merged] == ["南京", "林黛玉"]
-    assert integrate_glossary_reply(existing, extracted, ()) == existing + tuple(
-        extracted
+    merged = integrate_glossary_reply(
+        existing, extracted, SelectedGlossaryTypes(("character",))
     )
+    assert [item.original for item in merged] == ["南京", "林黛玉"]
+    assert integrate_glossary_reply(
+        existing, extracted, AllGlossaryTypes()
+    ) == existing + tuple(extracted)
 
 
 def schema_at(node: object, *path: str) -> JsonObject:
@@ -378,7 +421,6 @@ def schema_at(node: object, *path: str) -> JsonObject:
 
 def glossary_entry_schema() -> JsonObject:
     response_format = glossary_response_format()
-    assert response_format is not None
     return schema_at(
         response_format,
         "json_schema",
@@ -411,7 +453,6 @@ def test_glossary_response_format_is_strict_mode_compliant() -> None:
         ]
 
     response_format = glossary_response_format()
-    assert response_format is not None
     assert response_format["type"] == "json_schema"
     json_schema = schema_at(response_format, "json_schema")
     assert json_schema["name"] == "glossary_entries"
@@ -423,4 +464,4 @@ def test_glossary_response_format_is_strict_mode_compliant() -> None:
         response_format, "json_schema", "schema", "properties", "entries"
     )
     assert reply_entries_property["items"] == entry_schema
-    assert glossary_response_format(True) is None
+    assert glossary_response_format(True) == {}

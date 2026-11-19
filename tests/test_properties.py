@@ -2,13 +2,16 @@
 
 import json
 from itertools import chain, zip_longest
+from types import MappingProxyType
+from typing import Final
 
-from fakes import DONE_LINES
+from fakes import sse_bytes
 from hypothesis import assume, given
 from hypothesis import strategies as st
 
-from l2l.config.values import is_paragraph_tri_state
-from l2l.glossary import is_entries_table
+from l2l.config.api import apply_api_environment
+from l2l.config.values import parse_paragraph_setting
+from l2l.glossary import reply_entries_document
 from l2l.http import StreamState, ingest_raw_line, plan_backoff
 from l2l.json_values import (
     JsonObject,
@@ -24,38 +27,51 @@ from l2l.json_values import (
     is_string_array,
     is_string_keyed_table,
 )
-from l2l.monads import Ok, cons_to_tuple
-from l2l.settings import UNSET, PartialApiSettings, Unset
+from l2l.monads import (
+    Err,
+    Ok,
+    cons_to_tuple,
+)
+from l2l.settings import (
+    ApiSettings,
+    ExplicitParagraphCount,
+    SuppliedApiSetting,
+)
 from l2l.text import (
-    ThinkState,
+    SeekingOpeningTag,
+    ThinkingState,
+    UsageNotReported,
     cache_key,
     count_paragraphs,
     ensure_blank_line_separators,
     estimate_tokens,
     make_chunks,
+    parse_reported_usage,
     split_paragraphs,
     split_to_budget,
     think_step,
 )
 
-PLAIN_TEXT = st.text(
+PLAIN_TEXT: Final = st.text(
     alphabet=st.characters(min_codepoint=32, max_codepoint=0x9FFF),
     max_size=120,
 )
 
 
 def feed_think(body: str, chunk_size: int) -> str:
-    state = ThinkState()
+    state: ThinkingState = SeekingOpeningTag()
     parts: list[str] = []
     for start in range(0, len(body), chunk_size):
         state, _thinking, visible = think_step(state, body[start : start + chunk_size])
         parts.append(visible)
 
-    tail = (
-        state.buffered_text
-        if state.scanning_opening_tag and not state.inside_reasoning
-        else ""
-    )
+    match state:
+        case SeekingOpeningTag(buffered_text):
+            tail = buffered_text
+
+        case _:
+            tail = ""
+
     return "".join(parts) + tail
 
 
@@ -125,14 +141,14 @@ def test_cache_key_is_deterministic_and_content_sensitive(
     assert key != cache_key(chunk_text + "x", model)
 
 
-PARAGRAPH = st.text(
+PARAGRAPH: Final = st.text(
     alphabet=st.characters(min_codepoint=32, max_codepoint=0x4DBF).filter(
         lambda char: not char.isspace()
     ),
     min_size=1,
     max_size=20,
 )
-SEPARATOR = st.sampled_from(["\n\n", "\n\n\n", "\n \n", "\n\t\n"])
+SEPARATOR: Final = st.sampled_from(["\n\n", "\n\n\n", "\n \n", "\n\t\n"])
 
 
 @st.composite
@@ -172,14 +188,14 @@ def test_ensure_blank_line_separators_preserves_paragraph_count(
     assert count_paragraphs(joined) == len(expected)
 
 
-STREAM_TEXT = st.text(
+STREAM_TEXT: Final = st.text(
     alphabet=st.characters(min_codepoint=32, max_codepoint=0x10FFFF).filter(
         lambda char: char != "<"
     ),
     max_size=12,
 ).filter(lambda text: not text.isspace())
-EMPTY_CHUNK: JsonObject = {}
-CONTENT_CHUNKS = st.fixed_dictionaries(
+EMPTY_CHUNK: Final[JsonObject] = MappingProxyType({})
+CONTENT_CHUNKS: Final = st.fixed_dictionaries(
     {
         "choices": st.lists(
             st.fixed_dictionaries(
@@ -190,7 +206,7 @@ CONTENT_CHUNKS = st.fixed_dictionaries(
         )
     }
 )
-USAGE_CHUNKS = st.fixed_dictionaries(
+USAGE_CHUNKS: Final = st.fixed_dictionaries(
     {
         "usage": st.fixed_dictionaries(
             {
@@ -200,19 +216,10 @@ USAGE_CHUNKS = st.fixed_dictionaries(
         )
     }
 )
-STREAM_CHUNKS = st.lists(
+STREAM_CHUNKS: Final = st.lists(
     st.one_of(CONTENT_CHUNKS, USAGE_CHUNKS, st.just(EMPTY_CHUNK)),
     max_size=15,
 )
-
-
-def sse_bytes(chunks: list[JsonObject]) -> list[bytes]:
-    lines: list[bytes] = []
-    for chunk in chunks:
-        lines.append(b"data: " + json.dumps(chunk).encode("utf-8") + b"\n")
-        lines.append(b"\n")
-    lines.extend(DONE_LINES)
-    return lines
 
 
 def chunk_content(chunk: object) -> str:
@@ -250,63 +257,69 @@ def test_stream_fold_concatenates_deltas_and_keeps_last_usage(
 
     usages = [chunk["usage"] for chunk in chunks if "usage" in chunk]
     if usages:
-        assert state.reported_usage is not None
-        assert dict(state.reported_usage) == usages[-1]
+        assert state.reported_usage == parse_reported_usage(usages[-1])
     else:
-        assert state.reported_usage is None
-
-
-OPTIONAL_TEXT = st.one_of(st.just(UNSET), st.text(min_size=1, max_size=4))
-OPTIONAL_NUMBER = st.one_of(
-    st.just(UNSET), st.integers(min_value=1, max_value=99).map(float)
-)
+        assert state.reported_usage == Err(UsageNotReported())
 
 
 @st.composite
-def partial_settings(draw: st.DrawFn) -> PartialApiSettings:
-    return PartialApiSettings(
-        base_url=draw(OPTIONAL_TEXT),
-        api_key=draw(OPTIONAL_TEXT),
-        model=draw(OPTIONAL_TEXT),
-        timeout=draw(OPTIONAL_NUMBER),
-        maximum_tokens=draw(
-            st.one_of(st.just(UNSET), st.integers(min_value=1, max_value=99))
-        ),
+def api_settings(draw: st.DrawFn) -> ApiSettings:
+    return ApiSettings(
+        base_url=SuppliedApiSetting(draw(st.text(max_size=4))),
+        api_key=SuppliedApiSetting(draw(st.text(max_size=4))),
+        model=SuppliedApiSetting(draw(st.text(max_size=4))),
+        timeout=draw(st.floats(min_value=0.1, max_value=99.0)),
+        maximum_tokens=draw(st.integers(min_value=1, max_value=999)),
         parameters=draw(
-            st.one_of(
-                st.just(UNSET),
-                st.dictionaries(
-                    st.text(min_size=1, max_size=2, alphabet="xyz"),
-                    st.integers(min_value=0, max_value=9),
-                ),
+            st.dictionaries(
+                st.text(min_size=1, max_size=2, alphabet="xyz"),
+                st.integers(min_value=0, max_value=9),
             )
         ),
     )
 
 
-@given(partial_settings(), partial_settings(), partial_settings())
-def test_partial_merge_is_associative(
-    first: PartialApiSettings,
-    second: PartialApiSettings,
-    third: PartialApiSettings,
+@given(api_settings())
+def test_api_environment_layer_without_variables_is_identity(
+    settings: ApiSettings,
 ) -> None:
-    assert first.merge(second).merge(third) == first.merge(second.merge(third))
+    assert apply_api_environment(settings, {}) == Ok(settings)
 
 
-@given(partial_settings())
-def test_partial_merge_has_identity(settings: PartialApiSettings) -> None:
-    assert settings.merge(PartialApiSettings()) == settings
-
-
-@given(partial_settings(), partial_settings())
-def test_partial_merge_params_deep_merges(
-    base: PartialApiSettings, extra: PartialApiSettings
+@given(
+    api_settings(),
+    st.dictionaries(
+        st.sampled_from(("TRANSLATE_BASE_URL", "TRANSLATE_API_KEY", "TRANSLATE_MODEL")),
+        st.text(
+            min_size=1,
+            max_size=6,
+            alphabet=st.characters(min_codepoint=33, max_codepoint=122),
+        ),
+    ),
+)
+def test_api_environment_layer_applies_only_present_strings(
+    settings: ApiSettings, variables: dict[str, str]
 ) -> None:
-    merged = base.merge(extra)
-    if not isinstance(base.parameters, Unset) and not isinstance(
-        extra.parameters, Unset
-    ):
-        assert merged.parameters == {**base.parameters, **extra.parameters}
+    layered = apply_api_environment(settings, variables)
+    assert isinstance(layered, Ok)
+    expected_base_url = (
+        SuppliedApiSetting(variables["TRANSLATE_BASE_URL"])
+        if "TRANSLATE_BASE_URL" in variables
+        else settings.base_url
+    )
+    expected_api_key = (
+        SuppliedApiSetting(variables["TRANSLATE_API_KEY"])
+        if "TRANSLATE_API_KEY" in variables
+        else settings.api_key
+    )
+    expected_model = (
+        SuppliedApiSetting(variables["TRANSLATE_MODEL"])
+        if "TRANSLATE_MODEL" in variables
+        else settings.model
+    )
+    assert layered.value.base_url == expected_base_url
+    assert layered.value.api_key == expected_api_key
+    assert layered.value.model == expected_model
 
 
 @given(
@@ -323,11 +336,11 @@ def test_plan_backoff_is_monotone_and_capped(
     assert all(delay <= cap for delay in delays)
 
 
-JSON_SCALARS: st.SearchStrategy[JsonValue] = st.one_of(
+JSON_SCALARS: Final[st.SearchStrategy[JsonValue]] = st.one_of(
     st.none(),
     st.booleans(),
     st.integers(),
-    st.floats(allow_nan=False),
+    st.floats(allow_nan=False, allow_infinity=False),
     st.text(),
 )
 
@@ -338,31 +351,45 @@ def json_containers(
     return st.lists(children) | st.dictionaries(st.text(), children)
 
 
-JSON_VALUES: st.SearchStrategy[JsonValue] = st.recursive(
+JSON_VALUES: Final[st.SearchStrategy[JsonValue]] = st.recursive(
     JSON_SCALARS,
     json_containers,
     max_leaves=20,
 )
 
-NON_JSON_VALUES: st.SearchStrategy[object] = st.one_of(
+NON_FINITE_FLOATS: Final[st.SearchStrategy[float]] = st.sampled_from(
+    (float("nan"), float("inf"), float("-inf"))
+)
+
+NON_JSON_VALUES: Final[st.SearchStrategy[object]] = st.one_of(
     st.binary(),
     st.complex_numbers(),
+    NON_FINITE_FLOATS,
     st.sets(st.integers()),
     st.tuples(st.integers()),
 )
 
-WHITESPACE_TEXT: st.SearchStrategy[str] = st.text(
+WHITESPACE_TEXT: Final[st.SearchStrategy[str]] = st.text(
     alphabet=" \t\n\r\x0b\x0c", min_size=1
 )
 
-NON_STRING_JSON_VALUES: st.SearchStrategy[object] = st.one_of(
+NON_STRING_JSON_VALUES: Final[st.SearchStrategy[object]] = st.one_of(
     st.none(),
     st.booleans(),
     st.integers(),
-    st.floats(allow_nan=False),
+    st.floats(allow_nan=False, allow_infinity=False),
     st.lists(JSON_VALUES),
     st.dictionaries(st.text(), JSON_VALUES),
 )
+
+
+def test_json_value_guard_handles_deeply_nested_values() -> None:
+    value: object = None
+    for _ in range(2_000):
+        value = [value]
+
+    assert is_json_value(value)
+    assert is_json_array(value)
 
 
 @given(JSON_VALUES)
@@ -390,6 +417,25 @@ def test_json_guards_reject_values_outside_json(value: object) -> None:
     assert not is_json_value(value)
     assert not is_json_object(value)
     assert not is_json_array(value)
+
+
+@given(
+    st.one_of(
+        NON_FINITE_FLOATS,
+        st.lists(NON_FINITE_FLOATS, min_size=1),
+        st.dictionaries(st.text(), NON_FINITE_FLOATS, min_size=1),
+        st.dictionaries(st.integers(), JSON_VALUES, min_size=1),
+        st.lists(st.dictionaries(st.integers(), JSON_VALUES, min_size=1), min_size=1),
+    )
+)
+def test_json_value_guard_rejects_invalid_numbers_and_nested_object_keys(
+    value: object,
+) -> None:
+    assert not is_json_value(value)
+
+
+def test_json_value_guard_rejects_deeply_nested_non_string_keys() -> None:
+    assert not is_json_value({"outer": [{"inner": {1: "invalid"}}]})
 
 
 @given(
@@ -504,36 +550,40 @@ def test_table_array_guard_rejects_non_list_containers() -> None:
 
 
 @given(st.one_of(st.booleans(), st.integers(min_value=1)))
-def test_paragraph_tri_state_guard_accepts_flags_and_positive_counts(
+def test_paragraph_setting_parse_accepts_flags_and_positive_counts(
     value: bool | int,
 ) -> None:
-    assert is_paragraph_tri_state(value)
+    expected = value if isinstance(value, bool) else ExplicitParagraphCount(value)
+    assert parse_paragraph_setting(value) == Ok(expected)
 
 
 @given(
     st.one_of(
         st.integers(max_value=0),
-        st.floats(allow_nan=False),
+        st.floats(allow_nan=False, allow_infinity=False),
         st.text(),
         st.none(),
         st.lists(st.integers()),
     )
 )
-def test_paragraph_tri_state_guard_rejects_everything_else(value: object) -> None:
-    assert not is_paragraph_tri_state(value)
+def test_paragraph_setting_parse_rejects_everything_else(value: object) -> None:
+    assert isinstance(parse_paragraph_setting(value), Err)
 
 
 @given(st.dictionaries(st.text(), JSON_VALUES), JSON_VALUES)
-def test_entries_table_guard_accepts_tables_with_entries(
+def test_reply_envelope_parser_accepts_tables_with_entries(
     table: dict[str, JsonValue], entries: JsonValue
 ) -> None:
-    assert is_entries_table({**table, "entries": entries})
+    document = {**table, "entries": entries}
+    if is_json_array(entries):
+        assert reply_entries_document(document) == Ok(entries)
+    else:
+        assert isinstance(reply_entries_document(document), Err)
 
 
 @given(
     st.one_of(
         JSON_SCALARS,
-        st.lists(JSON_VALUES),
         st.dictionaries(
             st.text().filter(lambda key: key != "entries"),
             JSON_VALUES,
@@ -541,7 +591,7 @@ def test_entries_table_guard_accepts_tables_with_entries(
         ),
     )
 )
-def test_entries_table_guard_rejects_tables_without_entries(
-    value: object,
+def test_reply_envelope_parser_rejects_replies_without_an_entries_array(
+    value: JsonValue,
 ) -> None:
-    assert not is_entries_table(value)
+    assert isinstance(reply_entries_document(value), Err)

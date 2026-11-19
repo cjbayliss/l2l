@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import json
+from typing import assert_never
 lazy from collections.abc import Mapping
 
+from l2l.glossary import GlossaryEntry, MissingGlossaryText, SuppliedGlossaryText
 from l2l.languages import (
-    expected_target_scripts,
+    TargetLanguage,
+    TargetLanguageVerdict,
+    UnknownTargetLanguage,
     instruction_uses_target_language,
     scripts_description,
+    source_language_text,
+    target_language_scripts,
 )
 from l2l.messages import chunk_budget_violation_message
-from l2l.monads import Just, Maybe
 from l2l.pipeline import unit_plan_for_pass
 from l2l.plans import (
+    AlignedWorkGroups,
+    RegroupedWorkGroups,
     UnitCall,
     oversized_paragraph_sizes,
     plan_pass_chunks,
@@ -21,14 +28,9 @@ from l2l.plans import (
     preceding_modes,
     resolve_work_groups,
 )
-from l2l.settings import (
-    Config,
-    PassDefinition,
-    PassMode,
-    Setup,
-    effective_target_language,
-)
 from l2l.text import (
+    KnownScript,
+    UnknownScript,
     dominant_script,
     estimate_tokens,
     split_paragraphs,
@@ -36,6 +38,42 @@ from l2l.text import (
 )
 lazy from l2l.context import Context
 lazy from l2l.json_values import JsonValue
+lazy from l2l.prompts import (
+    CUSTOM_PROMPT_SELECTION,
+    CharacterLimit,
+    MaximumCharacters,
+    ParagraphTolerance,
+    ParagraphToleranceDisabled,
+    ParagraphToleranceWithin,
+    UnlimitedCharacters,
+)
+lazy from l2l.settings import (
+    Config,
+    ParagraphSetting,
+    ParagraphsPerCall,
+    PassDefinition,
+    PassMode,
+    Setup,
+    TokenBudgetGrouping,
+)
+
+
+def paragraph_tolerance_text(tolerance: ParagraphTolerance) -> str:
+    match tolerance:
+        case ParagraphToleranceDisabled():
+            return "disabled"
+
+        case ParagraphToleranceWithin(count):
+            return str(count)
+
+
+def maximum_characters_text(maximum_characters: MaximumCharacters) -> str:
+    match maximum_characters:
+        case UnlimitedCharacters():
+            return "unlimited"
+
+        case CharacterLimit(count):
+            return str(count)
 
 
 def source_report_line(text: str, source_paragraphs: tuple[str, ...]) -> str:
@@ -48,11 +86,11 @@ def source_report_line(text: str, source_paragraphs: tuple[str, ...]) -> str:
 def target_language_report_note(
     run_context: Context, pass_definition: PassDefinition
 ) -> str:
-    language = effective_target_language(
-        run_context.target_language, pass_definition.target_language
+    language = pass_definition.target
+    return (
+        f"target language {language.text} "
+        f"(scripts: {scripts_description(target_language_scripts(language))})"
     )
-    scripts = expected_target_scripts(language)
-    return f"target language {language} (scripts: {scripts_description(scripts)})"
 
 
 def pass_report_header(number: int, total: int, pass_definition: PassDefinition) -> str:
@@ -79,8 +117,8 @@ def unit_call_report_lines(calls: tuple[UnitCall, ...]) -> tuple[str, ...]:
     )
 
 
-def work_group_warning_lines(warning: Maybe[str]) -> tuple[str, ...]:
-    return (f"  warning: {warning.value}",) if isinstance(warning, Just) else ()
+def work_group_warning_lines(warning: str) -> tuple[str, ...]:
+    return (f"  warning: {warning}",) if warning else ()
 
 
 def budget_violation_lines(
@@ -101,6 +139,23 @@ def budget_violation_lines(
     )
 
 
+def grouping_report_details(
+    pass_definition: PassDefinition,
+    source_paragraphs: tuple[str, ...],
+    source_budget: int,
+    chunk_budget: int,
+) -> tuple[str, tuple[tuple[int, int], ...]]:
+    match pass_definition.paragraph_grouping:
+        case TokenBudgetGrouping():
+            return (
+                f", source budget ~{chunk_budget} tokens",
+                oversized_paragraph_sizes(source_paragraphs, source_budget),
+            )
+
+        case ParagraphsPerCall():
+            return "", ()
+
+
 def text_pass_report_lines(
     run_context: Context,
     pass_definition: PassDefinition,
@@ -114,37 +169,48 @@ def text_pass_report_lines(
     pass_plan = plan_pass_chunks(
         run_context, pass_definition, earlier_pass_modes, source_paragraphs
     )
-    work_groups, warning = resolve_work_groups(
-        pass_definition.paragraphs_per_call,
+    work_group_resolution = resolve_work_groups(
+        pass_definition.paragraph_grouping,
         source_paragraphs,
         unit_plan,
         pass_definition.name,
         pass_plan.chunk_budget,
     )
+    work_groups: tuple[tuple[str, ...], ...]
+    warning_lines: tuple[str, ...]
+    match work_group_resolution:
+        case AlignedWorkGroups(groups=groups):
+            work_groups = groups
+            warning_lines = ()
+
+        case RegroupedWorkGroups(groups=groups, warning=warning):
+            work_groups = groups
+            warning_lines = work_group_warning_lines(warning)
+
+        case _:
+            assert_never(work_group_resolution)
+
     calls = plan_unit_calls(
         run_context,
         pass_definition,
         unit_plan,
         work_groups,
         unit_separators(unit_plan, separators),
-        None,
+        "",
         glossary=run_context.glossary_entries,
         earlier_pass_modes=earlier_pass_modes,
     )
-    groups_by_budget = pass_definition.paragraphs_per_call == 0
-    budget_note = (
-        f", source budget ~{pass_plan.chunk_budget} tokens" if groups_by_budget else ""
-    )
-    violations = (
-        oversized_paragraph_sizes(source_paragraphs, pass_plan.source_budget)
-        if groups_by_budget
-        else ()
+    budget_note, violations = grouping_report_details(
+        pass_definition,
+        source_paragraphs,
+        pass_plan.source_budget,
+        pass_plan.chunk_budget,
     )
     return (
         f"{header}: {language_note}, mode={pass_definition.mode}, "
         f"{len(work_groups)} unit(s){budget_note}",
         *unit_call_report_lines(calls),
-        *work_group_warning_lines(warning),
+        *warning_lines,
         *budget_violation_lines(pass_definition, violations, pass_plan.source_budget),
     )
 
@@ -222,40 +288,62 @@ def parameters_text(parameters: Mapping[str, JsonValue]) -> str:
     return json.dumps(dict(parameters), sort_keys=True, ensure_ascii=False, default=str)
 
 
+def effective_pass_target(pass_definition: PassDefinition) -> TargetLanguageVerdict:
+    return pass_definition.target
+
+
+def glossary_script_warnings(
+    entry: GlossaryEntry, target_scripts: tuple[str, ...]
+) -> tuple[str, ...]:
+    match entry.translated:
+        case MissingGlossaryText():
+            return ()
+
+        case SuppliedGlossaryText(text=rendering):
+            if not rendering.strip() or not target_scripts:
+                return ()
+
+            match dominant_script(rendering):
+                case UnknownScript():
+                    return ()
+
+                case KnownScript(code=code) if code in target_scripts:
+                    return ()
+
+                case KnownScript():
+                    return (
+                        f"glossary entry {entry.original!r} renders as {rendering!r}, "
+                        "which is not in the target script(s) "
+                        f"{scripts_description(target_scripts)}; "
+                        "the glossary may come from another target language",
+                    )
+
+
 def setup_warnings(setup: Setup) -> tuple[str, ...]:
-    target_scripts = expected_target_scripts(setup.target_language)
-    unknown_language_warnings: tuple[str, ...] = (
-        (
-            f"target language {setup.target_language} is not recognized; "
-            "script checks fall back to the ASCII-letter heuristic",
-        )
-        if not target_scripts
-        else ()
-    )
+    target_scripts = target_language_scripts(setup.target)
+    unknown_language_warnings: tuple[str, ...]
+    match setup.target:
+        case UnknownTargetLanguage(text=text):
+            unknown_language_warnings = (
+                f"target language {text} is not recognized; "
+                "script checks fall back to the ASCII-letter heuristic",
+            )
+
+        case TargetLanguage():
+            unknown_language_warnings = ()
     instruction_warnings = tuple(
         f"pass {number} [{pass_definition.name}]: instruction does not mention "
-        f"the target language {language}; add {{target_language}} to the instruction"
+        f"the target language {target.text}; add {{target_language}} to the instruction"
         for number, pass_definition in enumerate(setup.passes, 1)
-        for language in (
-            effective_target_language(
-                setup.target_language, pass_definition.target_language
-            ),
-        )
+        for target in (effective_pass_target(pass_definition),)
         if pass_definition.mode != "update_glossary"
         and pass_definition.instruction.strip()
-        and not instruction_uses_target_language(pass_definition.instruction, language)
+        and not instruction_uses_target_language(pass_definition.instruction, target)
     )
     glossary_warnings = tuple(
-        f"glossary entry {entry.original!r} renders as {rendering!r}, which is "
-        f"not in the target script(s) {scripts_description(target_scripts)}; "
-        "the glossary may come from another target language"
+        warning
         for entry in setup.glossary_entries
-        for rendering in (entry.translated or "",)
-        for script in (dominant_script(rendering),)
-        if rendering.strip()
-        and target_scripts
-        and script
-        and script not in target_scripts
+        for warning in glossary_script_warnings(entry, target_scripts)
     )
     return setup.config_warnings + (
         unknown_language_warnings + instruction_warnings + glossary_warnings
@@ -278,15 +366,16 @@ def api_setup_lines(config: Config) -> tuple[str, ...]:
 
 
 def prompt_label(pass_definition: PassDefinition) -> str:
-    return (
-        f"built-in role={pass_definition.prompt_role}"
-        if pass_definition.prompt_role is not None
-        else "legacy instruction"
-    )
+    match pass_definition.prompt_role:
+        case "custom":
+            return "legacy instruction"
+
+        case prompt_role:
+            return f"built-in role={prompt_role}"
 
 
 def prompt_metadata_lines(pass_definition: PassDefinition) -> tuple[str, ...]:
-    if pass_definition.prompt_role is None:
+    if pass_definition.prompt_role == CUSTOM_PROMPT_SELECTION:
         return ()
 
     included = ", ".join(
@@ -311,19 +400,16 @@ def prompt_metadata_lines(pass_definition: PassDefinition) -> tuple[str, ...]:
 def pass_setup_lines(
     setup: Setup, number: int, pass_definition: PassDefinition
 ) -> tuple[str, ...]:
-    language = effective_target_language(
-        setup.target_language, pass_definition.target_language
-    )
+    target = effective_pass_target(pass_definition)
     uses_placeholder = "{target_language}" in pass_definition.instruction
     summary = (
         f"pass {number}/{len(setup.passes)} [{pass_definition.name}]: "
         f"mode={pass_definition.mode} ascii={pass_definition.ascii} "
-        f"ensure_paragraphs={pass_definition.ensure_paragraphs} "
         f"retranslate_untranslated={pass_definition.retranslate_untranslated} "
-        f"model={pass_definition.model or '<default>'} "
+        f"model={pass_definition.model} "
         f"instruction={len(pass_definition.instruction)} chars "
-        f"target_language={language} "
-        f"scripts={scripts_description(expected_target_scripts(language))} "
+        f"target_language={target.text} "
+        f"scripts={scripts_description(target_language_scripts(target))} "
         f"uses_target_language_placeholder={uses_placeholder} "
         f"style=formality:{pass_definition.style.formality} "
         f"honorifics:{pass_definition.style.honorifics} "
@@ -337,15 +423,17 @@ def pass_setup_lines(
     )
     output_values = (
         ("paragraphs", pass_definition.output.paragraphs),
-        ("maximum_characters", pass_definition.output.maximum_characters),
-        ("unit_tolerance", pass_definition.unit_paragraph_tolerance),
-        ("pass_tolerance", pass_definition.pass_paragraph_tolerance),
+        (
+            "maximum_characters",
+            maximum_characters_text(pass_definition.output.maximum_characters),
+        ),
+        (
+            "paragraph_tolerance",
+            paragraph_tolerance_text(pass_definition.paragraph_tolerance),
+        ),
     )
     output_line = "  output: {}".format(
-        " ".join(
-            "{}={}".format(label, "unset" if value is None else value)
-            for label, value in output_values
-        )
+        " ".join(f"{label}={value}" for label, value in output_values)
     )
     return (summary, *parameters, output_line, *prompt_metadata_lines(pass_definition))
 
@@ -361,14 +449,14 @@ def glossary_setup_lines(setup: Setup) -> tuple[str, ...]:
     )
 
 
-def setup_report(setup: Setup, effective_ensure_paragraphs: bool | int) -> str:
-    global_scripts = expected_target_scripts(setup.target_language)
+def setup_report(setup: Setup, effective_ensure_paragraphs: ParagraphSetting) -> str:
+    global_scripts = target_language_scripts(setup.target)
     return "\n".join(
         (
             *api_setup_lines(setup.config),
-            f"target_language: {setup.target_language} "
+            f"target_language: {setup.target.text} "
             f"(scripts: {scripts_description(global_scripts)})",
-            f"source_language: {setup.source_language}",
+            f"source_language: {source_language_text(setup.source)}",
             *tuple(
                 line
                 for number, pass_definition in enumerate(setup.passes, 1)

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from functools import reduce
-lazy from collections.abc import Mapping
+lazy from collections.abc import Callable, Mapping
 
 from l2l.cache import cached_translation
-from l2l.effects import now
-from l2l.errors import TranslationError, fail_ascii, fail_ascii_collapse
-from l2l.http import RepairOutcome, RepairPolicy, repaired_call
-from l2l.languages import normalized_language_name
+from l2l.effects import CacheMiss, now
+from l2l.errors import (
+    ConfigError,
+    TranslationError,
+    fail_ascii,
+    fail_ascii_collapse,
+)
+from l2l.http import RepairOutcome, RepairPolicy, ignore_exhausted_repair, repaired_call
 from l2l.messages import (
     ascii_cache_hit_message,
     ascii_llm_message,
@@ -19,15 +23,11 @@ from l2l.messages import (
 )
 from l2l.monads import (
     IO,
-    NOTHING,
     Err,
-    Just,
-    Maybe,
     Ok,
     Result,
     io_and_then,
     io_bind,
-    io_map,
     io_pure,
     io_result,
     io_result_map,
@@ -41,13 +41,15 @@ from l2l.plans import (
 )
 from l2l.settings import (
     PassDefinition,
-    effective_target_language,
+    ascii_fix_salt,
     resolve_call_settings,
-    salt,
 )
 from l2l.text import (
-    CACHE_SALT_VERSION,
+    VALIDATED_OUTPUT,
+    AsciiDrop,
+    OutputVerdict,
     Translated,
+    UnvalidatedOutput,
     Usage,
     cache_key,
     drop_non_ascii,
@@ -58,6 +60,13 @@ from l2l.text import (
     usage_delta,
 )
 lazy from l2l.context import Context
+
+
+def parse_ascii_reply(usage: Usage) -> Callable[[str], Result[Translated, CacheMiss]]:
+    def parse(text: str) -> Result[Translated, CacheMiss]:
+        return Ok(Translated(text, usage)) if text.isascii() else Err(CacheMiss())
+
+    return parse
 
 
 def ascii_fix_llm(
@@ -71,23 +80,21 @@ def ascii_fix_llm(
     key = cache_key(
         source_paragraph,
         model,
-        salt(
-            CACHE_SALT_VERSION,
-            "ascii-fix",
-            pass_definition.name,
-            normalized_language_name(
-                effective_target_language(
-                    run_context.target_language, pass_definition.target_language
-                )
-            ),
+        ascii_fix_salt(
+            pass_definition,
             run_context.settings.ascii_fix_instruction,
+            pass_definition.target,
         ),
         output_paragraph,
         overrides=parameters,
     )
 
-    def validate(result: str) -> Maybe[str]:
-        return NOTHING if result.isascii() else Just("reply was not pure ASCII")
+    def ascii_reply_problem(result: str) -> OutputVerdict:
+        return (
+            VALIDATED_OUTPUT
+            if result.isascii()
+            else UnvalidatedOutput("reply was not pure ASCII")
+        )
 
     def on_repair(failed: int, _problem: str) -> IO[None]:
         return verbose_log(
@@ -109,10 +116,11 @@ def ascii_fix_llm(
             run_context.settings.ascii_fix_instruction,
             build_ascii_fix_user(source_paragraph, output_paragraph),
             RepairPolicy(
-                validate=validate,
+                validate=ascii_reply_problem,
                 build_retry_user=build_retry_user,
                 maximum_repairs=run_context.settings.ascii_fix_attempts - 1,
                 on_repair=on_repair,
+                on_exhausted=ignore_exhausted_repair,
             ),
         )
         return io_result_map(call(usage), to_translated)
@@ -123,7 +131,7 @@ def ascii_fix_llm(
         usage,
         compute=start,
         hit_log=verbose_log(run_context, ascii_cache_hit_message()),
-        acceptable=str.isascii,
+        parse=parse_ascii_reply(usage),
     )
 
 
@@ -152,39 +160,55 @@ def repair_paragraph(
         if isinstance(result, Err):
             return io_result(result)
 
-        final, drop = drop_non_ascii(
+        final, drops = drop_non_ascii(
             result.value.text,
             run_context.settings.ascii_character_map,
             run_context.settings.ascii_fix_attempts,
             index,
         )
 
+        def log_drop(logged: IO[None], drop: AsciiDrop) -> IO[None]:
+            return io_and_then(
+                logged, run_context.console.log(ascii_drop_warning(drop))
+            )
+
         def emit(_: None) -> Result[Translated, TranslationError]:
             return Ok(Translated(final + separator, result.value.usage))
 
-        return (
-            io_map(run_context.console.log(ascii_drop_warning(drop.value)), emit)
-            if isinstance(drop, Just)
-            else io_result(emit(None))
+        return io_and_then(
+            reduce(log_drop, drops, io_pure(None)), io_result(emit(None))
         )
 
-    return io_and_then(
-        verbose_log(run_context, ascii_llm_message(index, total)),
-        io_bind(
-            ascii_fix_llm(
-                run_context,
-                pass_definition,
-                (
-                    source_paragraphs[index]
-                    if index < len(source_paragraphs)
-                    else "(unavailable)"
-                ),
-                paragraph,
-                usage,
+    def without_source() -> Result[Translated, TranslationError]:
+        return fail_ascii(
+            pass_definition.name,
+            ConfigError(
+                f"paragraph {index + 1} has no matching source paragraph to "
+                "repair against"
             ),
-            repaired,
-        ),
-    )
+        )
+
+    def with_source(source: str) -> IO[Result[Translated, TranslationError]]:
+        return io_and_then(
+            verbose_log(run_context, ascii_llm_message(index, total)),
+            io_bind(
+                ascii_fix_llm(
+                    run_context,
+                    pass_definition,
+                    source,
+                    paragraph,
+                    usage,
+                ),
+                repaired,
+            ),
+        )
+
+    # An actual source paragraph is required for LLM repair; substituting an
+    # empty one would send the model a prompt without the original text.
+    if index >= len(source_paragraphs):
+        return io_result(without_source())
+
+    return with_source(source_paragraphs[index])
 
 
 def stubborn_paragraphs(

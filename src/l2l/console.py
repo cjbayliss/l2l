@@ -16,6 +16,7 @@ lazy from collections.abc import Callable
 from l2l.monads import (
     IO,
     Cons,
+    ConsList,
     Reference,
     cons_to_tuple,
     io_and_then,
@@ -49,12 +50,15 @@ class StatusView:
 
 
 def status_line_text(view: StatusView, now_value: float) -> str:
+    paragraphs = (
+        f", paragraphs: [{view.paragraphs_done}/{view.paragraphs_total}]"
+        if view.paragraphs_total > 0
+        else ""
+    )
     line = (
         f"{view.label}: time elapsed: {now_value - view.started:.2f}s, "
-        f"tokens received: {view.tokens}"
+        f"tokens received: {view.tokens}{paragraphs}"
     )
-    if view.paragraphs_total > 0:
-        line += f", paragraphs: [{view.paragraphs_done}/{view.paragraphs_total}]"
     return view.prefix + line if view.prefix else line
 
 
@@ -183,8 +187,8 @@ class StatusLine:
     halt: threading.Event = field(
         default_factory=threading.Event, repr=False, compare=False
     )
-    worker: Reference[threading.Thread | None] = field(
-        default_factory=partial(Reference[threading.Thread | None], None),
+    worker: Reference[tuple[threading.Thread, ...]] = field(
+        default_factory=partial(Reference[tuple[threading.Thread, ...]], ()),
         repr=False,
         compare=False,
     )
@@ -241,14 +245,14 @@ class StatusLine:
                 daemon=True,
             )
 
-            def boot(_: threading.Thread | None) -> IO[None]:
+            def boot(_: tuple[threading.Thread, ...]) -> IO[None]:
                 def thunk() -> None:
                     self.halt.clear()
                     thread.start()
 
                 return IO(thunk)
 
-            return io_bind(write_reference(self.worker, thread), boot)
+            return io_bind(write_reference(self.worker, (thread,)), boot)
 
         drawn = io_atomic(
             self.lock,
@@ -274,11 +278,16 @@ class StatusLine:
         )
 
     def stop_worker(self) -> IO[None]:
-        def join_if_running(worker: threading.Thread | None) -> IO[None]:
+        def join_if_running(threads: tuple[threading.Thread, ...]) -> IO[None]:
             def thunk() -> None:
-                if worker is not None and worker.is_alive():
-                    self.halt.set()
-                    worker.join(timeout=1.0)
+                match threads:
+                    case (worker,):
+                        self.halt.set()
+                        if worker.is_alive():
+                            worker.join(timeout=1.0)
+
+                    case _:
+                        return
 
             return IO(thunk)
 
@@ -353,6 +362,8 @@ def terminal_size() -> IO[tuple[int, int]]:
         except OSError, ValueError, AttributeError:
             size = shutil.get_terminal_size()
 
+        # probing can report zero rows or columns for closed or redirected
+        # descriptors, but rendering requires a positive size
         columns = size.columns if size.columns > 0 else 80
         lines = size.lines if size.lines > 0 else 24
         return columns, lines
@@ -365,14 +376,11 @@ def terminal_columns(size: tuple[int, int]) -> int:
 
 
 def display_width(text: str) -> int:
-    width = 0
-    for char in text:
-        if unicodedata.combining(char):
-            continue
-
-        width += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
-
-    return width
+    return sum(
+        2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        for char in text
+        if not unicodedata.combining(char)
+    )
 
 
 def row_count(text: str, width: int) -> int:
@@ -444,8 +452,8 @@ class Console:
     stream: TextIO
     status: StatusLine
     verbose: Reference[bool] = field(default_factory=partial(Reference[bool], False))
-    events: Reference[Cons[LogEvent] | None] = field(
-        default_factory=partial(Reference[Cons[LogEvent] | None], None)
+    events: Reference[ConsList[LogEvent]] = field(
+        default_factory=partial(Reference[ConsList[LogEvent]], ())
     )
     pending_raw: Reference[str] = field(default_factory=partial(Reference[str], ""))
     displayed_rows: Reference[int] = field(default_factory=partial(Reference[int], 0))
@@ -454,10 +462,10 @@ class Console:
     def record(self, text: str, verbose_only: bool, raw: bool) -> IO[None]:
         def tracked(
             width: int,
-        ) -> Callable[[Cons[LogEvent] | None], tuple[Cons[LogEvent] | None, IO[None]]]:
+        ) -> Callable[[ConsList[LogEvent]], tuple[ConsList[LogEvent], IO[None]]]:
             def step(
-                events: Cons[LogEvent] | None,
-            ) -> tuple[Cons[LogEvent] | None, IO[None]]:
+                events: ConsList[LogEvent],
+            ) -> tuple[ConsList[LogEvent], IO[None]]:
                 event = LogEvent(
                     text=text,
                     verbose_only=verbose_only,
@@ -477,7 +485,7 @@ class Console:
                         io_pure(None),
                     )
 
-                return Cons(event, events), io_bind(
+                return (Cons(event, events),), io_bind(
                     read_reference(self.verbose), counted
                 )
 
@@ -592,7 +600,7 @@ class Console:
                 tuple[int, StatusView],
             ]
         ]:
-            def ordered(events: Cons[LogEvent] | None) -> tuple[LogEvent, ...]:
+            def ordered(events: ConsList[LogEvent]) -> tuple[LogEvent, ...]:
                 return cons_to_tuple(events)
 
             return io_pair(

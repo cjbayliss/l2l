@@ -3,28 +3,29 @@
 from __future__ import annotations
 
 import os
-import re
-import shlex
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from types import MappingProxyType
-from typing import Final
+from typing import Final, final
 lazy from collections.abc import Mapping
 
-from l2l.config.values import is_paragraph_tri_state
+from l2l.config.values import parse_paragraph_setting
 from l2l.effects import read_text_file
-from l2l.errors import TranslationError, fail_config
-from l2l.filtering import FILTER_KINDS, FilterSettings, FilterSpec, parse_filter_kind
-from l2l.glossary import GLOSSARY_ENTRY_TYPES
+from l2l.errors import ConfigError, TranslationError, fail_config
+from l2l.glossary import (
+    AllGlossaryTypes,
+    GlossaryEntryType,
+    GlossaryTypeSelection,
+    SelectedGlossaryTypes,
+    parse_glossary_entry_type,
+)
 from l2l.json_values import (
     is_json_object,
     is_non_empty_string,
-    is_non_empty_string_array,
-    is_object_list,
-    is_object_table,
     is_string_array,
     is_string_keyed_table,
 )
+from l2l.languages import TargetLanguageVerdict, parse_target_language
 from l2l.monads import (
     IO,
     Err,
@@ -37,45 +38,55 @@ from l2l.monads import (
     io_traverse,
     result_bind,
     result_map,
+    result_map_error,
     result_sequence,
 )
 from l2l.prompts import (
     PROMPT_SECTION_NAMES,
-    OutputParagraphs,
-    OutputPolicyPatch,
+    CharacterLimit,
+    OutputPolicy,
     PromptSectionName,
     PromptSectionOrigin,
     PromptSectionOverride,
-    StyleFormality,
-    StyleHonorifics,
-    StylePolicyPatch,
-    StyleRegisterFidelity,
+    StylePolicy,
 )
 from l2l.settings import (
+    DEFAULT_CONCURRENT_CALLS,
     PASS_KEYS,
-    UNSET,
+    BuiltInInstruction,
+    CustomInstruction,
+    ExplicitModel,
+    ExplicitParagraphs,
+    InheritedModel,
+    InheritedParagraphs,
     OptionDefaults,
-    ParagraphTriState,
+    ParagraphGrouping,
+    ParagraphOption,
+    ParagraphsPerCall,
     PassDraft,
-    Unset,
+    PassInstruction,
+    PassMode,
+    PassModel,
+    TokenBudgetGrouping,
     parse_pass_mode,
 )
-
-EMPTY_STYLE_PATCH: Final = StylePolicyPatch()
-
-EMPTY_OUTPUT_PATCH: Final = OutputPolicyPatch()
 
 EMPTY_PROMPT_SECTION_OVERRIDES: Final[
     Mapping[PromptSectionName, PromptSectionOverride]
 ] = MappingProxyType({})
 
+DEFAULT_DOCUMENT_TARGET: Final = parse_target_language("English")
+
+DEFAULT_PASS_OPTIONS: Final = OptionDefaults()
+
+DEFAULT_PASS_STYLE: Final = StylePolicy()
+
+DEFAULT_PASS_OUTPUT: Final = OutputPolicy()
+
 
 def parse_options_table(
-    path: str, table: object
+    path: str, table: Mapping[str, object]
 ) -> Result[OptionDefaults, TranslationError]:
-    if not is_string_keyed_table(table):
-        return fail_config(f"{path}: [options] must be a table")
-
     unknown = sorted(
         set(table)
         - {
@@ -94,12 +105,19 @@ def parse_options_table(
     if not isinstance(ascii_value, bool):
         return fail_config(f"{path}: [options] ascii must be true or false")
 
-    ensure_paragraphs = table.get("ensure_paragraphs", False)
-    if not is_paragraph_tri_state(ensure_paragraphs):
-        return fail_config(
-            f"{path}: [options] ensure_paragraphs must be true, false, "
-            "or a positive integer"
-        )
+    ensure_paragraphs: ParagraphOption
+    if "ensure_paragraphs" not in table:
+        ensure_paragraphs = InheritedParagraphs()
+    else:
+        match parse_paragraph_setting(table["ensure_paragraphs"]):
+            case Ok(setting):
+                ensure_paragraphs = ExplicitParagraphs(setting)
+
+            case Err(_):
+                return fail_config(
+                    f"{path}: [options] ensure_paragraphs must be true, false, "
+                    "or a positive integer"
+                )
 
     retranslate_untranslated = table.get("retranslate_untranslated", False)
     if not isinstance(retranslate_untranslated, bool):
@@ -119,284 +137,170 @@ def parse_options_table(
             ensure_paragraphs=ensure_paragraphs,
             retranslate_untranslated=retranslate_untranslated,
             substitute_glossary_terms=substitute_glossary_terms,
-            ensure_paragraphs_explicit="ensure_paragraphs" in table,
         )
     )
 
 
-def parse_filter_script(
-    path: str, value: object
-) -> Result[tuple[str, ...], TranslationError]:
-    if is_non_empty_string_array(value) and value:
-        return Ok(tuple(value))
-
-    if is_non_empty_string(value):
-        try:
-            command = tuple(shlex.split(value))
-        except ValueError as error:
-            return fail_config(f"{path}: [filter] script is not valid syntax: {error}")
-
-        if command:
-            return Ok(command)
-
+def pass_mode_error(path: str, name: str) -> Err[TranslationError]:
     return fail_config(
-        f"{path}: [filter] script must be a non-empty command string or "
-        "a non-empty array of non-empty strings"
+        f"{path}: [pass.{name}]: mode must be analysis, translate, review, "
+        "or update_glossary"
     )
 
 
-def parse_pattern_filter(
-    path: str, table: Mapping[str, object]
-) -> Result[FilterSpec, TranslationError]:
-    if "pattern" not in table:
-        return fail_config(f"{path}: [filter] pattern filter requires pattern")
+def renders_built_in_prompt(instruction: PassInstruction, mode: PassMode) -> bool:
+    match instruction:
+        case BuiltInInstruction():
+            return mode != "update_glossary"
 
-    pattern_value = table["pattern"]
-    if not is_non_empty_string(pattern_value):
-        return fail_config(f"{path}: [filter] pattern must be a non-empty string")
-
-    try:
-        pattern = re.compile(pattern_value)
-    except re.error as error:
-        return fail_config(f"{path}: [filter] pattern is invalid: {error}")
-
-    return Ok(FilterSpec("pattern", pattern=pattern))
+        case CustomInstruction():
+            return False
 
 
-def parse_short_paragraphs_filter(
-    path: str, table: Mapping[str, object]
-) -> Result[FilterSpec, TranslationError]:
-    if "minimum_characters" not in table:
-        return fail_config(
-            f"{path}: [filter] short_paragraphs filter requires minimum_characters"
-        )
+def glossary_type_selection(
+    types: tuple[GlossaryEntryType, ...],
+) -> GlossaryTypeSelection:
+    match types:
+        case ():
+            return AllGlossaryTypes()
 
-    minimum = table["minimum_characters"]
-    if not isinstance(minimum, int) or isinstance(minimum, bool) or minimum < 1:
-        return fail_config(
-            f"{path}: [filter] minimum_characters must be a positive integer"
-        )
-
-    return Ok(FilterSpec("short_paragraphs", minimum_characters=minimum))
-
-
-def parse_filter_table_spec(
-    path: str, table: Mapping[str, object]
-) -> Result[FilterSpec, TranslationError]:
-    kind = parse_filter_kind(table.get("kind"))
-    if kind is None:
-        return fail_config(
-            "{}: [filter] filter kind must be one of: {}".format(
-                path, ", ".join(FILTER_KINDS)
-            )
-        )
-
-    allowed = {
-        "duplicate_paragraphs": {"kind"},
-        "pattern": {"kind", "pattern"},
-        "short_paragraphs": {"kind", "minimum_characters"},
-    }[kind]
-    unknown = sorted(set(table) - allowed)
-    if unknown:
-        return fail_config(
-            "{}: [filter] {}: unknown or inapplicable key(s): {}".format(
-                path, kind, ", ".join(unknown)
-            )
-        )
-
-    match kind:
-        case "duplicate_paragraphs":
-            return Ok(FilterSpec(kind))
-        case "pattern":
-            return parse_pattern_filter(path, table)
-        case "short_paragraphs":
-            return parse_short_paragraphs_filter(path, table)
-
-
-def parse_filter_spec(
-    path: str, value: object, index: int
-) -> Result[FilterSpec, TranslationError]:
-    if is_string_keyed_table(value):
-        return parse_filter_table_spec(path, value)
-
-    if isinstance(value, str) and parse_filter_kind(value) == "duplicate_paragraphs":
-        return Ok(FilterSpec("duplicate_paragraphs"))
-
-    return fail_config(
-        f"{path}: [filter] filters entry {index + 1} must be "
-        '"duplicate_paragraphs" or a table with a valid kind and its options'
-    )
-
-
-def parse_filter_table(
-    path: str, table: object
-) -> Result[FilterSettings, TranslationError]:
-    if not is_string_keyed_table(table):
-        return fail_config(f"{path}: [filter] must be a table")
-
-    unknown = sorted(set(table) - {"script", "filters"})
-    if unknown:
-        return fail_config(
-            "{}: [filter]: unknown key(s): {} (expected: script, filters)".format(
-                path, ", ".join(unknown)
-            )
-        )
-
-    filters_value = table.get("filters", [])
-    if not is_object_list(filters_value):
-        return fail_config(f"{path}: [filter] filters must be an array")
-    if "filters" in table and not filters_value:
-        return fail_config(f"{path}: [filter] filters must not be empty")
-
-    script_value = table.get("script")
-    if script_value is None and not filters_value:
-        return fail_config(
-            f"{path}: [filter] requires at least one of script or filters"
-        )
-
-    specs = result_sequence(
-        parse_filter_spec(path, value, index)
-        for index, value in enumerate(filters_value)
-    )
-
-    def build(
-        command: tuple[str, ...] | None,
-    ) -> Result[FilterSettings, TranslationError]:
-        return result_map(specs, partial(FilterSettings, command))
-
-    if script_value is None:
-        return build(None)
-
-    return result_bind(parse_filter_script(path, script_value), build)
+        case _:
+            return SelectedGlossaryTypes(types)
 
 
 def pass_draft_from(
     path: str,
     name: str,
     table: Mapping[str, object],
-    instruction: str | None,
+    instruction: PassInstruction,
+    mode: PassMode,
+    options: OptionDefaults = DEFAULT_PASS_OPTIONS,
+    global_target: TargetLanguageVerdict = DEFAULT_DOCUMENT_TARGET,
+    style: StylePolicy = DEFAULT_PASS_STYLE,
+    output: OutputPolicy = DEFAULT_PASS_OUTPUT,
     prompts: Mapping[PromptSectionName, PromptSectionOverride] = (
         EMPTY_PROMPT_SECTION_OVERRIDES
     ),
-    style_patch: StylePolicyPatch = EMPTY_STYLE_PATCH,
-    output_patch: OutputPolicyPatch = EMPTY_OUTPUT_PATCH,
 ) -> Result[PassDraft, TranslationError]:
-    mode = parse_pass_mode(table.get("mode", "translate"))
-    if mode is None:
-        return fail_config(
-            f"{path}: [pass.{name}]: mode must be analysis, translate, review, "
-            "or update_glossary"
-        )
-
-    if prompts and (instruction is not None or mode == "update_glossary"):
+    if prompts and not renders_built_in_prompt(instruction, mode):
         return fail_config(
             f"{path}: [pass.{name}]: per-pass prompt overrides apply only to "
             "built-in rendered translate, review, or analysis passes"
         )
 
-    paragraphs_per_call_value = table.get("paragraphs_per_call")
-    if paragraphs_per_call_value is None:
-        paragraphs_per_call: int | Unset = UNSET
-    elif (
-        not isinstance(paragraphs_per_call_value, bool)
-        and isinstance(paragraphs_per_call_value, int)
-        and paragraphs_per_call_value >= 0
-    ):
-        paragraphs_per_call = paragraphs_per_call_value
-    else:
-        return fail_config(
-            f"{path}: [pass.{name}]: paragraphs_per_call must be a non-negative "
-            "integer (0 groups by token budget)"
-        )
+    paragraph_grouping: ParagraphGrouping = TokenBudgetGrouping()
+    if "paragraphs_per_call" in table:
+        paragraphs_per_call_value = table["paragraphs_per_call"]
+        if (
+            not isinstance(paragraphs_per_call_value, bool)
+            and isinstance(paragraphs_per_call_value, int)
+            and paragraphs_per_call_value >= 0
+        ):
+            paragraph_grouping = (
+                TokenBudgetGrouping()
+                if paragraphs_per_call_value == 0
+                else ParagraphsPerCall(paragraphs_per_call_value)
+            )
+        else:
+            return fail_config(
+                f"{path}: [pass.{name}]: paragraphs_per_call must be a non-negative "
+                "integer (0 groups by token budget)"
+            )
 
-    if paragraphs_per_call is not UNSET and mode not in ("translate", "review"):
-        return fail_config(
-            f"{path}: [pass.{name}]: paragraphs_per_call applies only "
-            "to translate and review passes"
-        )
+        if mode not in ("translate", "review"):
+            return fail_config(
+                f"{path}: [pass.{name}]: paragraphs_per_call applies only "
+                "to translate and review passes"
+            )
 
-    concurrent_calls_value = table.get("concurrent_calls")
-    if concurrent_calls_value is None:
-        concurrent_calls: int | Unset = UNSET
-    elif (
-        not isinstance(concurrent_calls_value, bool)
-        and isinstance(concurrent_calls_value, int)
-        and concurrent_calls_value >= 1
-    ):
-        concurrent_calls = concurrent_calls_value
-    else:
-        return fail_config(
-            f"{path}: [pass.{name}]: concurrent_calls must be a positive integer"
-        )
+    concurrent_calls = DEFAULT_CONCURRENT_CALLS
+    if "concurrent_calls" in table:
+        concurrent_calls_value = table["concurrent_calls"]
+        if (
+            not isinstance(concurrent_calls_value, bool)
+            and isinstance(concurrent_calls_value, int)
+            and concurrent_calls_value >= 1
+        ):
+            concurrent_calls = concurrent_calls_value
+        else:
+            return fail_config(
+                f"{path}: [pass.{name}]: concurrent_calls must be a positive integer"
+            )
 
-    if concurrent_calls is not UNSET and mode not in ("translate", "review"):
-        return fail_config(
-            f"{path}: [pass.{name}]: concurrent_calls applies only "
-            "to translate and review passes"
-        )
+        if mode not in ("translate", "review"):
+            return fail_config(
+                f"{path}: [pass.{name}]: concurrent_calls applies only "
+                "to translate and review passes"
+            )
 
-    ascii_value = table.get("ascii")
-    if ascii_value is None:
-        ascii_setting: bool | Unset = UNSET
-    elif isinstance(ascii_value, bool):
+    ascii_setting = options.ascii
+    if "ascii" in table:
+        ascii_value = table["ascii"]
+        if not isinstance(ascii_value, bool):
+            return fail_config(f"{path}: [pass.{name}]: ascii must be true or false")
+
         ascii_setting = ascii_value
-    else:
-        return fail_config(f"{path}: [pass.{name}]: ascii must be true or false")
 
-    ensure_paragraphs_value = table.get("ensure_paragraphs")
-    if ensure_paragraphs_value is None:
-        ensure_paragraphs_setting: ParagraphTriState | Unset = UNSET
-    elif is_paragraph_tri_state(ensure_paragraphs_value):
-        ensure_paragraphs_setting = ensure_paragraphs_value
+    ensure_paragraphs: ParagraphOption
+    if "ensure_paragraphs" not in table:
+        ensure_paragraphs = InheritedParagraphs()
     else:
-        return fail_config(
-            f"{path}: [pass.{name}]: ensure_paragraphs must be true, false, "
-            "or a positive integer"
-        )
+        match parse_paragraph_setting(table["ensure_paragraphs"]):
+            case Ok(setting):
+                ensure_paragraphs = ExplicitParagraphs(setting)
 
-    retranslate_value = table.get("retranslate_untranslated")
-    if retranslate_value is None:
-        retranslate_setting: bool | Unset = UNSET
-    elif isinstance(retranslate_value, bool):
+            case Err(_):
+                return fail_config(
+                    f"{path}: [pass.{name}]: ensure_paragraphs must be true, false, "
+                    "or a positive integer"
+                )
+
+    retranslate_setting = options.retranslate_untranslated
+    if "retranslate_untranslated" in table:
+        retranslate_value = table["retranslate_untranslated"]
+        if not isinstance(retranslate_value, bool):
+            return fail_config(
+                f"{path}: [pass.{name}]: retranslate_untranslated must be true or false"
+            )
+
         retranslate_setting = retranslate_value
-    else:
-        return fail_config(
-            f"{path}: [pass.{name}]: retranslate_untranslated must be true or false"
-        )
 
-    substitute_value = table.get("substitute_glossary_terms")
-    if substitute_value is None:
-        substitute_setting: bool | Unset = UNSET
-    elif isinstance(substitute_value, bool):
+    substitute_setting = options.substitute_glossary_terms
+    if "substitute_glossary_terms" in table:
+        substitute_value = table["substitute_glossary_terms"]
+        if not isinstance(substitute_value, bool):
+            return fail_config(
+                f"{path}: [pass.{name}]: substitute_glossary_terms "
+                "must be true or false"
+            )
+
         substitute_setting = substitute_value
-    else:
-        return fail_config(
-            f"{path}: [pass.{name}]: substitute_glossary_terms must be true or false"
-        )
 
-    if substitute_setting is not UNSET and mode not in ("translate", "review"):
+    if "substitute_glossary_terms" in table and mode not in ("translate", "review"):
         return fail_config(
             f"{path}: [pass.{name}]: substitute_glossary_terms applies only "
             "to translate and review passes"
         )
 
-    model_value = table.get("model")
-    if model_value is None:
-        model: str | Unset = UNSET
-    elif is_non_empty_string(model_value):
-        model = model_value.strip()
-    else:
-        return fail_config(f"{path}: [pass.{name}]: model must be a non-empty string")
+    model: PassModel = InheritedModel()
+    if "model" in table:
+        model_value = table["model"]
+        if not is_non_empty_string(model_value):
+            return fail_config(
+                f"{path}: [pass.{name}]: model must be a non-empty string"
+            )
 
-    target_language_value = table.get("target_language")
-    if target_language_value is None:
-        target_language: str | Unset = UNSET
-    elif is_non_empty_string(target_language_value):
-        target_language = target_language_value.strip()
-    else:
-        return fail_config(
-            f"{path}: [pass.{name}]: target_language must be a non-empty string"
-        )
+        model = ExplicitModel(model_value.strip())
+
+    target_language = global_target
+    if "target_language" in table:
+        target_language_value = table["target_language"]
+        if not is_non_empty_string(target_language_value):
+            return fail_config(
+                f"{path}: [pass.{name}]: target_language must be a non-empty string"
+            )
+
+        target_language = parse_target_language(target_language_value.strip())
 
     if "include_types" in table and mode != "update_glossary":
         return fail_config(
@@ -410,94 +314,65 @@ def pass_draft_from(
             f"{path}: [pass.{name}]: include_types must be a list of strings"
         )
 
-    if any(value not in GLOSSARY_ENTRY_TYPES for value in include_types_value):
+    parsed_types: Result[GlossaryTypeSelection, TranslationError] = result_map(
+        result_sequence(
+            parse_glossary_entry_type(value) for value in include_types_value
+        ),
+        glossary_type_selection,
+    )
+
+    parameters_value = table.get("params", {})
+    if not is_json_object(parameters_value):
         return fail_config(
-            "{}: [pass.{}]: include_types entries must be chosen from: {}".format(
-                path, name, ", ".join(GLOSSARY_ENTRY_TYPES)
+            f"{path}: [pass.{name}]: params must be a table"
+            if not is_string_keyed_table(parameters_value)
+            else f"{path}: [pass.{name}]: params must contain only JSON values"
+        )
+
+    def draft_with(
+        include_types: GlossaryTypeSelection,
+    ) -> Result[PassDraft, TranslationError]:
+        return Ok(
+            PassDraft(
+                name=name,
+                mode=mode,
+                instruction=instruction,
+                parameters=MappingProxyType(dict(parameters_value)),
+                target=target_language,
+                model=model,
+                ascii=ascii_setting,
+                ensure_paragraphs=ensure_paragraphs,
+                retranslate_untranslated=retranslate_setting,
+                substitute_glossary_terms=substitute_setting,
+                include_types=include_types,
+                prompts=prompts,
+                style=style,
+                output=output,
+                paragraph_grouping=paragraph_grouping,
+                concurrent_calls=concurrent_calls,
             )
         )
 
-    parameters_value = table.get("params", {})
-    if not is_string_keyed_table(parameters_value):
-        return fail_config(f"{path}: [pass.{name}]: params must be a table")
-    if not is_json_object(parameters_value):
-        return fail_config(
-            f"{path}: [pass.{name}]: params must contain only JSON values"
-        )
+    def named_error(error: TranslationError) -> TranslationError:
+        match error:
+            case ConfigError(message):
+                return ConfigError(
+                    f"{path}: [pass.{name}]: include_types entry {message}"
+                )
 
-    return Ok(
-        PassDraft(
-            name=name,
-            mode=mode,
-            instruction=instruction,
-            parameters=MappingProxyType(dict(parameters_value)),
-            model=model,
-            ascii=ascii_setting,
-            ensure_paragraphs=ensure_paragraphs_setting,
-            retranslate_untranslated=retranslate_setting,
-            substitute_glossary_terms=substitute_setting,
-            target_language=target_language,
-            include_types=tuple(include_types_value),
-            prompts=prompts,
-            style_patch=style_patch,
-            output_patch=output_patch,
-            ensure_paragraphs_explicit=ensure_paragraphs_setting,
-            paragraphs_per_call=paragraphs_per_call,
-            concurrent_calls=concurrent_calls,
-        )
-    )
+            case _:
+                return error
 
-
-def apply_default_options(
-    pass_drafts: tuple[PassDraft, ...],
-    options: OptionDefaults,
-    ensure_paragraphs_flag: ParagraphTriState,
-) -> tuple[PassDraft, ...]:
-    ensure_default = options.ensure_paragraphs or ensure_paragraphs_flag
-    return tuple(
-        replace(
-            pass_draft,
-            ascii=(
-                options.ascii
-                if isinstance(pass_draft.ascii, Unset)
-                else pass_draft.ascii
-            ),
-            ensure_paragraphs=(
-                ensure_default
-                if isinstance(pass_draft.ensure_paragraphs, Unset)
-                else pass_draft.ensure_paragraphs
-            ),
-            retranslate_untranslated=(
-                options.retranslate_untranslated
-                if isinstance(pass_draft.retranslate_untranslated, Unset)
-                else pass_draft.retranslate_untranslated
-            ),
-            substitute_glossary_terms=(
-                options.substitute_glossary_terms
-                if isinstance(pass_draft.substitute_glossary_terms, Unset)
-                else pass_draft.substitute_glossary_terms
-            ),
-        )
-        for pass_draft in pass_drafts
-    )
+    return result_bind(result_map_error(parsed_types, named_error), draft_with)
 
 
 def load_instruction_text(
     path: str, name: str, table: Mapping[str, object], base_directory: str
-) -> IO[Result[str | None, TranslationError]]:
+) -> IO[Result[PassInstruction, TranslationError]]:
     has_inline = "instruction" in table
     has_file = "instruction_file" in table
-    mode = table.get("mode", "translate")
     if not has_inline and not has_file:
-        if mode in ("translate", "review", "update_glossary", "analysis"):
-            return io_result(Ok(None))
-
-        return io_result(
-            fail_config(
-                f"{path}: [pass.{name}]: exactly one of instruction_file "
-                "or instruction is required"
-            )
-        )
+        return io_result(Ok(BuiltInInstruction()))
 
     if has_file == has_inline:
         return io_result(
@@ -514,7 +389,7 @@ def load_instruction_text(
                 fail_config(f"{path}: [pass.{name}]: instruction is empty")
             )
 
-        return io_result(Ok(instruction_value.strip()))
+        return io_result(Ok(CustomInstruction(instruction_value.strip())))
 
     instruction_file_value = table["instruction_file"]
     if not is_non_empty_string(instruction_file_value):
@@ -527,11 +402,11 @@ def load_instruction_text(
 
     def checked(
         text_result: Result[str, TranslationError],
-    ) -> Result[str | None, TranslationError]:
-        def check(text: str) -> Result[str | None, TranslationError]:
+    ) -> Result[PassInstruction, TranslationError]:
+        def check(text: str) -> Result[PassInstruction, TranslationError]:
             stripped = text.strip()
             if stripped:
-                return Ok(stripped)
+                return Ok(CustomInstruction(stripped))
 
             return fail_config(f"{path}: [pass.{name}]: instruction file is empty")
 
@@ -540,50 +415,61 @@ def load_instruction_text(
     return io_map(read_text_file(file_path, description), checked)
 
 
-def prompt_override_inline_text(
+@final
+@dataclass(frozen=True, slots=True)
+class InlinePromptOverride:
+    text: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class FilePromptOverride:
+    file_path: str
+
+
+type ParsedPromptOverride = InlinePromptOverride | FilePromptOverride
+
+
+def parse_prompt_section_value(
     path: str,
     description: str,
     section: str,
     value: object,
-    inline_origin: PromptSectionOrigin,
-) -> Result[PromptSectionOverride | None, TranslationError]:
-    if not isinstance(value, str):
-        return Ok(None)
+) -> Result[ParsedPromptOverride, TranslationError]:
+    match value:
+        case str() as text:
+            if not text.strip():
+                if text == "":
+                    return Ok(InlinePromptOverride(""))
 
-    if not value.strip():
-        if value == "":
-            return Ok(PromptSectionOverride("", inline_origin))
+                return fail_config(
+                    f'{path}: {description} {section} must be empty ("") to remove '
+                    "a section, or contain non-whitespace text"
+                )
 
-        return fail_config(
-            f'{path}: {description} {section} must be empty ("") to remove '
-            "a section, or contain non-whitespace text"
-        )
+            return Ok(InlinePromptOverride(text.strip()))
 
-    return Ok(PromptSectionOverride(value.strip(), inline_origin))
+        case _:
+            if not is_json_object(value):
+                return fail_config(
+                    f"{path}: {description} {section} must be inline text or "
+                    "a table with a single file key"
+                )
 
+            if set(value) != {"file"}:
+                return fail_config(
+                    f"{path}: {description} {section} must be a table "
+                    "with exactly one key, file"
+                )
 
-def prompt_override_file_path(
-    path: str, description: str, section: str, value: object
-) -> Result[str, TranslationError]:
-    if not is_json_object(value):
-        return fail_config(
-            f"{path}: {description} {section} must be inline text or "
-            "a table with a single file key"
-        )
+            file_value = value["file"]
+            if not is_non_empty_string(file_value):
+                return fail_config(
+                    f"{path}: {description} {section}: file must be "
+                    "a non-empty path string"
+                )
 
-    if set(value) != {"file"}:
-        return fail_config(
-            f"{path}: {description} {section} must be a table "
-            "with exactly one key, file"
-        )
-
-    file_value = value["file"]
-    if not is_non_empty_string(file_value):
-        return fail_config(
-            f"{path}: {description} {section}: file must be a non-empty path string"
-        )
-
-    return Ok(file_value)
+            return Ok(FilePromptOverride(file_value))
 
 
 def sorted_prompt_section_names(
@@ -607,6 +493,19 @@ def parse_prompt_overrides(
     if not is_string_keyed_table(table):
         return io_result(fail_config(f"{path}: {description} must be a table"))
 
+    return prompt_overrides_from_table(
+        path, table, base_directory, description, inline_origin, file_origin
+    )
+
+
+def prompt_overrides_from_table(
+    path: str,
+    table: Mapping[str, object],
+    base_directory: str,
+    description: str,
+    inline_origin: PromptSectionOrigin,
+    file_origin: PromptSectionOrigin,
+) -> IO[Result[Mapping[PromptSectionName, PromptSectionOverride], TranslationError]]:
     unknown = sorted(set(table) - set(PROMPT_SECTION_NAMES))
     if unknown:
         return io_result(
@@ -622,56 +521,57 @@ def parse_prompt_overrides(
 
     def parse_section(
         section: str,
-    ) -> IO[Result[PromptSectionOverride | None, TranslationError]]:
-        value = table[section]
-        inline_result = prompt_override_inline_text(
-            path, description, section, value, inline_origin
-        )
-        if isinstance(inline_result, Err) or inline_result.value is not None:
-            return io_result(inline_result)
+    ) -> IO[Result[PromptSectionOverride, TranslationError]]:
+        parsed = parse_prompt_section_value(path, description, section, table[section])
 
-        file_path_result = prompt_override_file_path(path, description, section, value)
-        if isinstance(file_path_result, Err):
-            return io_result(file_path_result)
+        match parsed:
+            case Err():
+                return io_result(parsed)
 
-        file_path = os.path.join(base_directory, file_path_result.value)
-        file_description = f"{description} {section}: prompt file"
+            case Ok():
+                match parsed.value:
+                    case InlinePromptOverride(text):
+                        return io_result(Ok(PromptSectionOverride(text, inline_origin)))
 
-        def checked(
-            text_result: Result[str, TranslationError],
-        ) -> Result[PromptSectionOverride | None, TranslationError]:
-            def section_override_from_text(
-                text: str,
-            ) -> Result[PromptSectionOverride | None, TranslationError]:
-                stripped_text = text.strip()
-                return (
-                    Ok(PromptSectionOverride(stripped_text, file_origin))
-                    if stripped_text
-                    else fail_config(
-                        f"{path}: {description} {section}: prompt file is empty"
-                    )
-                )
+                    case FilePromptOverride(file_path):
+                        prompt_file_path = os.path.join(base_directory, file_path)
+                        file_description = f"{description} {section}: prompt file"
 
-            return result_bind(text_result, section_override_from_text)
+                        def checked(
+                            text_result: Result[str, TranslationError],
+                        ) -> Result[PromptSectionOverride, TranslationError]:
+                            def section_override_from_text(
+                                text: str,
+                            ) -> Result[PromptSectionOverride, TranslationError]:
+                                stripped_text = text.strip()
+                                return (
+                                    Ok(
+                                        PromptSectionOverride(
+                                            stripped_text, file_origin
+                                        )
+                                    )
+                                    if stripped_text
+                                    else fail_config(
+                                        f"{path}: {description} {section}: "
+                                        "prompt file is empty"
+                                    )
+                                )
 
-        return io_map(read_text_file(file_path, file_description), checked)
+                            return result_bind(text_result, section_override_from_text)
+
+                        return io_map(
+                            read_text_file(prompt_file_path, file_description),
+                            checked,
+                        )
 
     def build(
-        parsed: tuple[PromptSectionOverride | None, ...],
+        parsed: tuple[PromptSectionOverride, ...],
     ) -> Result[Mapping[PromptSectionName, PromptSectionOverride], TranslationError]:
-        overrides: dict[PromptSectionName, PromptSectionOverride] = {
-            section_name: override
-            for section_name, override in zip(
-                sorted_prompt_section_names(table), parsed, strict=True
-            )
-            if override is not None
-        }
+        overrides = dict(zip(sorted_prompt_section_names(table), parsed, strict=True))
         return Ok(MappingProxyType(overrides))
 
     def combine(
-        parsed_result: Result[
-            tuple[PromptSectionOverride | None, ...], TranslationError
-        ],
+        parsed_result: Result[tuple[PromptSectionOverride, ...], TranslationError],
     ) -> Result[Mapping[PromptSectionName, PromptSectionOverride], TranslationError]:
         return result_bind(parsed_result, build)
 
@@ -692,83 +592,24 @@ STYLE_VALUES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType(
 )
 
 
-def style_formality_field(
-    path: str, description: str, table: Mapping[str, object]
-) -> Result[StyleFormality | None, TranslationError]:
-    match table.get("formality"):
-        case None:
-            return Ok(None)
-
-        case "preserve":
-            return Ok("preserve")
-
-        case "formal":
-            return Ok("formal")
-
-        case "informal":
-            return Ok("informal")
-
-        case _:
-            return fail_config(
-                "{}: {} formality must be one of: {}".format(
-                    path, description, ", ".join(STYLE_VALUES["formality"])
-                )
-            )
-
-
-def style_honorifics_field(
-    path: str, description: str, table: Mapping[str, object]
-) -> Result[StyleHonorifics | None, TranslationError]:
-    match table.get("honorifics"):
-        case None:
-            return Ok(None)
-
-        case "keep":
-            return Ok("keep")
-
-        case "drop":
-            return Ok("drop")
-
-        case "titles":
-            return Ok("titles")
-
-        case _:
-            return fail_config(
-                "{}: {} honorifics must be one of: {}".format(
-                    path, description, ", ".join(STYLE_VALUES["honorifics"])
-                )
-            )
-
-
-def style_register_fidelity_field(
-    path: str, description: str, table: Mapping[str, object]
-) -> Result[StyleRegisterFidelity | None, TranslationError]:
-    match table.get("register_fidelity"):
-        case None:
-            return Ok(None)
-
-        case "preserve":
-            return Ok("preserve")
-
-        case "soften":
-            return Ok("soften")
-
-        case _:
-            return fail_config(
-                "{}: {} register_fidelity must be one of: {}".format(
-                    path, description, ", ".join(STYLE_VALUES["register_fidelity"])
-                )
-            )
-
-
 def parse_style_table(
     path: str,
     table: object,
     description: str,
-) -> Result[StylePolicyPatch, TranslationError]:
+    base: StylePolicy,
+) -> Result[StylePolicy, TranslationError]:
     if not is_string_keyed_table(table):
         return fail_config(f"{path}: {description} must be a table")
 
+    return style_policy_from_table(path, table, description, base)
+
+
+def style_policy_from_table(
+    path: str,
+    table: Mapping[str, object],
+    description: str,
+    base: StylePolicy,
+) -> Result[StylePolicy, TranslationError]:
     unknown = sorted(set(table) - set(STYLE_KEYS))
     if unknown:
         return fail_config(
@@ -777,47 +618,73 @@ def parse_style_table(
             )
         )
 
-    formality_result = style_formality_field(path, description, table)
-    if isinstance(formality_result, Err):
-        return formality_result
+    policy = base
+    if "formality" in table:
+        match table["formality"]:
+            case "preserve" | "formal" | "informal" as formality:
+                policy = replace(policy, formality=formality)
 
-    honorifics_result = style_honorifics_field(path, description, table)
-    if isinstance(honorifics_result, Err):
-        return honorifics_result
+            case _:
+                return fail_config(
+                    "{}: {} formality must be one of: {}".format(
+                        path, description, ", ".join(STYLE_VALUES["formality"])
+                    )
+                )
 
-    register_fidelity_result = style_register_fidelity_field(path, description, table)
-    if isinstance(register_fidelity_result, Err):
-        return register_fidelity_result
+    if "honorifics" in table:
+        match table["honorifics"]:
+            case "keep" | "drop" | "titles" as honorifics:
+                policy = replace(policy, honorifics=honorifics)
 
-    return Ok(
-        StylePolicyPatch(
-            formality=formality_result.value,
-            honorifics=honorifics_result.value,
-            register_fidelity=register_fidelity_result.value,
-        )
-    )
+            case _:
+                return fail_config(
+                    "{}: {} honorifics must be one of: {}".format(
+                        path, description, ", ".join(STYLE_VALUES["honorifics"])
+                    )
+                )
+
+    if "register_fidelity" in table:
+        match table["register_fidelity"]:
+            case "preserve" | "soften" as register_fidelity:
+                policy = replace(policy, register_fidelity=register_fidelity)
+
+            case _:
+                return fail_config(
+                    "{}: {} register_fidelity must be one of: {}".format(
+                        path,
+                        description,
+                        ", ".join(STYLE_VALUES["register_fidelity"]),
+                    )
+                )
+
+    return Ok(policy)
 
 
-def document_style_patch(
-    path: str | None, document: Mapping[str, object]
-) -> Result[StylePolicyPatch, TranslationError]:
-    if "style" not in document:
-        return Ok(StylePolicyPatch())
-
-    return parse_style_table(path or "", document["style"], "[style]")
+def document_style_policy(
+    path: str, table: Mapping[str, object]
+) -> Result[StylePolicy, TranslationError]:
+    return style_policy_from_table(path, table, "[style]", StylePolicy())
 
 
 def pass_style_patch(
     path: str,
     name: str,
     table: Mapping[str, object],
-    instruction: str | None,
-    mode: object,
-) -> Result[StylePolicyPatch, TranslationError]:
+    instruction: PassInstruction,
+    mode: PassMode,
+    global_style: StylePolicy,
+) -> Result[StylePolicy, TranslationError]:
     if "style" not in table:
-        return Ok(StylePolicyPatch())
+        return (
+            Ok(global_style)
+            if renders_built_in_prompt(instruction, mode)
+            else Ok(StylePolicy())
+        )
 
-    if instruction is not None or mode not in ("translate", "review"):
+    if not renders_built_in_prompt(instruction, mode) or mode not in (
+        "translate",
+        "review",
+    ):
         return fail_config(
             f"{path}: [pass.{name}]: per-pass style applies only to built-in "
             "rendered translate and review passes"
@@ -827,6 +694,7 @@ def pass_style_patch(
         path,
         table["style"],
         f"[pass.{name}]: [pass.style]",
+        global_style,
     )
 
 
@@ -837,10 +705,20 @@ def parse_output_table(
     path: str,
     table: object,
     description: str,
-) -> Result[OutputPolicyPatch, TranslationError]:
+    base: OutputPolicy,
+) -> Result[OutputPolicy, TranslationError]:
     if not is_string_keyed_table(table):
         return fail_config(f"{path}: {description} must be a table")
 
+    return output_policy_from_table(path, table, description, base)
+
+
+def output_policy_from_table(
+    path: str,
+    table: Mapping[str, object],
+    description: str,
+    base: OutputPolicy,
+) -> Result[OutputPolicy, TranslationError]:
     unknown = sorted(set(table) - set(OUTPUT_KEYS))
     if unknown:
         return fail_config(
@@ -849,60 +727,63 @@ def parse_output_table(
             )
         )
 
+    policy = base
     paragraphs_value = table.get("paragraphs")
-    if paragraphs_value is None:
-        paragraphs_setting: OutputParagraphs | None = None
-    elif paragraphs_value == "exact":
-        paragraphs_setting = "exact"
-    elif paragraphs_value == "approximate":
-        paragraphs_setting = "approximate"
-    else:
-        return fail_config(
-            f'{path}: {description}: paragraphs must be "exact" or "approximate"'
-        )
+    if "paragraphs" in table:
+        match paragraphs_value:
+            case "exact" | "approximate" as paragraphs:
+                policy = replace(policy, paragraphs=paragraphs)
+
+            case _:
+                return fail_config(
+                    f"{path}: {description}: paragraphs must be "
+                    '"exact" or "approximate"'
+                )
 
     maximum_characters_value = table.get("maximum_characters")
-    if maximum_characters_value is None:
-        maximum_characters_setting = None
-    elif (
-        not isinstance(maximum_characters_value, bool)
-        and isinstance(maximum_characters_value, int)
-        and maximum_characters_value > 0
-    ):
-        maximum_characters_setting = maximum_characters_value
-    else:
-        return fail_config(
-            f"{path}: {description} maximum_characters must be a positive integer"
-        )
+    if "maximum_characters" in table:
+        if (
+            not isinstance(maximum_characters_value, bool)
+            and isinstance(maximum_characters_value, int)
+            and maximum_characters_value > 0
+        ):
+            policy = replace(
+                policy,
+                maximum_characters=CharacterLimit(maximum_characters_value),
+            )
+        else:
+            return fail_config(
+                f"{path}: {description} maximum_characters must be a positive integer"
+            )
 
-    return Ok(
-        OutputPolicyPatch(
-            paragraphs=paragraphs_setting,
-            maximum_characters=maximum_characters_setting,
-        )
-    )
+    return Ok(policy)
 
 
-def document_output_patch(
-    path: str | None, document: Mapping[str, object]
-) -> Result[OutputPolicyPatch, TranslationError]:
-    if "output" not in document:
-        return Ok(OutputPolicyPatch())
-
-    return parse_output_table(path or "", document["output"], "[output]")
+def document_output_policy(
+    path: str, table: Mapping[str, object]
+) -> Result[OutputPolicy, TranslationError]:
+    return output_policy_from_table(path, table, "[output]", OutputPolicy())
 
 
 def pass_output_patch(
     path: str,
     name: str,
     table: Mapping[str, object],
-    instruction: str | None,
-    mode: object,
-) -> Result[OutputPolicyPatch, TranslationError]:
+    instruction: PassInstruction,
+    mode: PassMode,
+    global_output: OutputPolicy,
+) -> Result[OutputPolicy, TranslationError]:
     if "output" not in table:
-        return Ok(OutputPolicyPatch())
+        return (
+            Ok(global_output)
+            if renders_built_in_prompt(instruction, mode)
+            else Ok(OutputPolicy())
+        )
 
-    if instruction is not None or mode not in ("translate", "review"):
+    if not renders_built_in_prompt(instruction, mode) or mode not in (
+        "translate",
+        "review",
+    ):
         return fail_config(
             f"{path}: [pass.{name}]: per-pass output applies only to built-in "
             "rendered translate and review passes"
@@ -912,19 +793,16 @@ def pass_output_patch(
         path,
         table["output"],
         f"[pass.{name}]: [pass.output]",
+        global_output,
     )
 
 
 def document_prompt_overrides(
-    path: str | None, document: Mapping[str, object]
+    path: str, table: Mapping[str, object]
 ) -> IO[Result[Mapping[PromptSectionName, PromptSectionOverride], TranslationError]]:
-    table = document.get("prompts")
-    if table is None:
-        return io_result(Ok(MappingProxyType({})))
-
-    base_directory = os.path.dirname(os.path.abspath(path or "."))
-    return parse_prompt_overrides(
-        path or "",
+    base_directory = os.path.dirname(os.path.abspath(path))
+    return prompt_overrides_from_table(
+        path,
         table,
         base_directory,
         "[prompts]",
@@ -950,7 +828,14 @@ def pass_prompt_overrides(
 
 
 def parse_pass_table(
-    path: str, name: str, table: object, base_directory: str
+    path: str,
+    name: str,
+    table: object,
+    base_directory: str,
+    options: OptionDefaults,
+    global_target: TargetLanguageVerdict,
+    global_style: StylePolicy,
+    global_output: OutputPolicy,
 ) -> IO[Result[PassDraft, TranslationError]]:
     if not is_string_keyed_table(table):
         return io_result(fail_config(f"{path}: [pass.{name}] must be a table"))
@@ -965,45 +850,55 @@ def parse_pass_table(
             )
         )
 
-    mode = table.get("mode", "translate")
+    parsed_mode = parse_pass_mode(table.get("mode", "translate"))
+    if isinstance(parsed_mode, Err):
+        return io_result(pass_mode_error(path, name))
+
+    mode = parsed_mode.value
 
     def assemble_draft(
-        instruction: str | None,
+        instruction: PassInstruction,
         prompts: Mapping[PromptSectionName, PromptSectionOverride],
     ) -> Result[PassDraft, TranslationError]:
         return result_bind(
-            pass_style_patch(path, name, table, instruction, mode),
+            pass_style_patch(path, name, table, instruction, mode, global_style),
             partial(finish_draft, instruction, prompts),
         )
 
     def finish_draft(
-        instruction: str | None,
+        instruction: PassInstruction,
         prompts: Mapping[PromptSectionName, PromptSectionOverride],
-        style_patch: StylePolicyPatch,
+        style: StylePolicy,
     ) -> Result[PassDraft, TranslationError]:
-        return result_bind(
-            pass_output_patch(path, name, table, instruction, mode),
-            partial(
-                pass_draft_from,
+        def with_output(output: OutputPolicy) -> Result[PassDraft, TranslationError]:
+            return pass_draft_from(
                 path,
                 name,
                 table,
                 instruction,
+                mode,
+                options,
+                global_target,
+                style,
+                output,
                 prompts,
-                style_patch,
-            ),
+            )
+
+        return result_bind(
+            pass_output_patch(path, name, table, instruction, mode, global_output),
+            with_output,
         )
 
     def combine_loaded(
         results: tuple[
-            Result[str | None, TranslationError],
+            Result[PassInstruction, TranslationError],
             Result[Mapping[PromptSectionName, PromptSectionOverride], TranslationError],
         ],
     ) -> IO[Result[PassDraft, TranslationError]]:
         instruction_result, prompts_result = results
 
         def with_instruction(
-            instruction: str | None,
+            instruction: PassInstruction,
         ) -> Result[PassDraft, TranslationError]:
             return result_bind(prompts_result, partial(assemble_draft, instruction))
 
@@ -1019,17 +914,17 @@ def parse_pass_table(
 
 
 def document_passes(
-    path: str, document: Mapping[str, object]
+    path: str,
+    pass_tables: Mapping[str, object],
+    options: OptionDefaults,
+    global_target: TargetLanguageVerdict,
+    global_style: StylePolicy,
+    global_output: OutputPolicy,
 ) -> IO[Result[tuple[PassDraft, ...], TranslationError]]:
-    entries = document.get("pass")
-    if entries is None:
-        return io_result(Ok(()))
-
-    if not is_object_table(entries) or not entries:
+    if not pass_tables:
         return io_result(
             fail_config(
-                f"{path}: [pass] must be a table of one or more named pass tables "
-                "([pass.<name>])"
+                f"no [pass.<name>] tables found; define at least one pass in {path}"
             )
         )
 
@@ -1043,7 +938,14 @@ def document_passes(
             )
 
         return parse_pass_table(
-            path, name_value, table, os.path.dirname(os.path.abspath(path))
+            path,
+            name_value,
+            table,
+            os.path.dirname(os.path.abspath(path)),
+            options,
+            global_target,
+            global_style,
+            global_output,
         )
 
-    return io_traverse(entries.items(), draft)
+    return io_traverse(pass_tables.items(), draft)

@@ -14,14 +14,24 @@ from fakes import make_console
 from l2l import keys
 from l2l.console import Console, toggle_verbose
 from l2l.keys import (
+    CbreakNotEntered,
     TabListener,
     TermiosState,
+    TtyUnavailable,
     enter_cbreak,
     is_toggle_key,
+    new_listener_thread_reference,
     open_tty,
     start_tab_listener,
 )
-from l2l.monads import IO, NOTHING, Just, Reference, read_reference, write_reference
+from l2l.monads import (
+    IO,
+    Err,
+    Ok,
+    new_reference,
+    read_reference,
+    write_reference,
+)
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="requires a POSIX TTY")
 
@@ -39,6 +49,8 @@ def listener_for(
         file_descriptor=file_descriptor,
         saved=saved,
         toggle=lambda: toggler(console),
+        thread=new_listener_thread_reference().run(),
+        restored=new_reference(False).run(),
     )
 
 
@@ -54,7 +66,7 @@ def test_open_tty_opens_the_tty_device(monkeypatch: pytest.MonkeyPatch) -> None:
         return 42
 
     monkeypatch.setattr(os, "open", granting_open)
-    assert open_tty().run() == Just(42)
+    assert open_tty().run() == Ok(42)
 
 
 def test_open_tty_falls_back_to_a_stdin_tty(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -72,7 +84,7 @@ def test_open_tty_falls_back_to_a_stdin_tty(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(os, "open", refuse)
     monkeypatch.setattr(os, "isatty", confirming_isatty)
     monkeypatch.setattr(sys, "stdin", FakeStdin())
-    assert open_tty().run() == Just(7)
+    assert open_tty().run() == Ok(7)
 
 
 def test_open_tty_without_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -90,13 +102,13 @@ def test_open_tty_without_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(os, "open", refuse)
     monkeypatch.setattr(os, "isatty", denying_isatty)
     monkeypatch.setattr(sys, "stdin", FakeStdin())
-    assert open_tty().run() is NOTHING
+    assert open_tty().run() == Err(TtyUnavailable())
 
 
 def test_enter_cbreak_fails_on_a_non_tty_fd(tmp_path: Path) -> None:
     file_descriptor = os.open(str(tmp_path / "plain"), os.O_RDWR | os.O_CREAT)
     try:
-        assert enter_cbreak(file_descriptor).run() is False
+        assert enter_cbreak(file_descriptor).run() == CbreakNotEntered()
     finally:
         os.close(file_descriptor)
 
@@ -187,7 +199,7 @@ def test_start_tab_listener_without_cbreak_stays_detached(
     def fixed_tcgetattr(file_descriptor: int) -> tuple[int, int, int]:
         return (1, 2, 3)
 
-    monkeypatch.setattr(keys, "open_tty", lambda: IO(lambda: Just(0)))
+    monkeypatch.setattr(keys, "open_tty", lambda: IO(lambda: Ok(0)))
     monkeypatch.setattr(termios, "tcgetattr", fixed_tcgetattr)
     monkeypatch.setattr(tty, "setcbreak", refuse)
     console, _ = make_console(live=True)
@@ -226,7 +238,7 @@ def test_start_tab_listener_attaches_to_a_working_tty(
     def dropping_setcbreak(file_descriptor: int) -> None:
         return None
 
-    monkeypatch.setattr(keys, "open_tty", lambda: IO(lambda: Just(0)))
+    monkeypatch.setattr(keys, "open_tty", lambda: IO(lambda: Ok(0)))
     monkeypatch.setattr(termios, "tcgetattr", fixed_tcgetattr)
     monkeypatch.setattr(termios, "tcsetattr", dropping_tcsetattr)
     monkeypatch.setattr(tty, "setcbreak", dropping_setcbreak)
@@ -251,7 +263,8 @@ def test_stop_restores_terminal_attributes_once(
         file_descriptor=0,
         saved=(),
         toggle=lambda: None,
-        restored=Reference(False),
+        thread=new_listener_thread_reference().run(),
+        restored=new_reference(False).run(),
     )
     listener.stop().run()
     listener.stop().run()

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import io
-from typing import TYPE_CHECKING
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final
 lazy from pathlib import Path
 
 from fakes import (
@@ -18,7 +19,7 @@ from fakes import (
 
 from l2l.ascii import ascii_collapse, ascii_fix_llm, stubborn_paragraphs
 from l2l.errors import TranslationError, fail_http
-from l2l.exit_state import ExitKind, ExitState
+from l2l.exit_state import ExitKind, ExitState, exit_message_text
 from l2l.monads import Ok, Result
 from l2l.pipeline import run_pipeline
 from l2l.plans import ascii_drop_warning
@@ -30,11 +31,12 @@ if TYPE_CHECKING:
 
 
 def final_message(state: ExitState) -> str:
-    assert state.message is not None
-    return state.message
+    return exit_message_text(state.message)
 
 
-USAGE = {"prompt_tokens": 5, "completion_tokens": 6, "cost": 0.2}
+USAGE: Final = MappingProxyType(
+    {"prompt_tokens": 5, "completion_tokens": 6, "cost": 0.2}
+)
 
 
 def test_ascii_drop_warning_mentions_paragraph_sample_and_attempts() -> None:
@@ -60,7 +62,7 @@ def test_stubborn_paragraphs_skip_mechanically_fixable_text() -> None:
 
 
 def test_ascii_enforcement_reports_a_failing_repair_call() -> None:
-    console, stderr = make_console()
+    console, _ = make_console()
     requests: list[HttpRequest] = []
 
     def open_once_then_fail(
@@ -77,14 +79,13 @@ def test_ascii_enforcement_reports_a_failing_repair_call() -> None:
         run_context, (translate_pass(ascii_output=True),), "文本。", 0.0, io.StringIO()
     ).run()
     assert state.kind is ExitKind.RUNTIME_ERROR
-    stderr.getvalue()
     assert "pass [translate] ascii enforcement failed" in final_message(state)
     assert "could not reach endpoint: down" in final_message(state)
     assert len(requests) == 4
 
 
 def test_ascii_enforcement_fails_fast_when_most_paragraphs_need_llm_repair() -> None:
-    console, stderr = make_console()
+    console, _ = make_console()
     http = FakeHttp(
         [
             FakeStreamResponse(
@@ -92,17 +93,16 @@ def test_ascii_enforcement_fails_fast_when_most_paragraphs_need_llm_repair() -> 
             )
         ]
     )
-    run_context = make_context(console, http.open, target_language="Zorblaxian")
+    run_context = make_context(console, http.open)
     state = run_pipeline(
         run_context,
-        (translate_pass(ascii_output=True),),
+        (translate_pass(ascii_output=True, target_language="Zorblaxian"),),
         "1。\n\n2。\n\n3。\n\n4。\n\n5。",
         0.0,
         io.StringIO(),
     ).run()
     assert state.kind is ExitKind.RUNTIME_ERROR
     assert len(http.requests) == 1
-    stderr.getvalue()
     assert "5 of 5 paragraph(s) would need LLM ASCII repair" in final_message(state)
     assert "untranslated text instead of translating" in final_message(state)
 
@@ -163,11 +163,14 @@ def test_ascii_repair_cache_keys_differ_by_target_language(tmp_path: Path) -> No
             console,
             http.open,
             cache_directory=str(cache_directory),
-            use_cache=True,
             target_language=language,
         )
         result = ascii_fix_llm(
-            run_context, translate_pass(ascii_output=True), "你好。", "Hi 中", Usage()
+            run_context,
+            translate_pass(ascii_output=True, target_language=language),
+            "你好。",
+            "Hi 中",
+            Usage(),
         ).run()
         assert isinstance(result, Ok)
 
@@ -177,3 +180,21 @@ def test_ascii_repair_cache_keys_differ_by_target_language(tmp_path: Path) -> No
 
     repair("French")
     assert len(http.requests) == 2
+
+
+def test_ascii_enforcement_fails_without_matching_source_paragraph() -> None:
+    console, _ = make_console()
+    http = FakeHttp(
+        [FakeStreamResponse(with_usage(stream_chunks("Hi.\n\nYo 中。"), USAGE))]
+    )
+    run_context = make_context(console, http.open)
+    state = run_pipeline(
+        run_context,
+        (translate_pass(ascii_output=True),),
+        "一。",
+        0.0,
+        io.StringIO(),
+    ).run()
+    assert state.kind is ExitKind.RUNTIME_ERROR
+    assert "no matching source paragraph" in final_message(state)
+    assert len(http.requests) == 1

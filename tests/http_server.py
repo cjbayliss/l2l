@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Self, cast, final, override
+from typing import Self, final, override
 
 type HttpResponder = Callable[
     [bytes, dict[str, str]], tuple[int, tuple[tuple[str, str], ...], bytes]
@@ -20,7 +21,7 @@ type JsonReply = tuple[int, tuple[tuple[str, str], ...], bytes]
 class ReceivedRequest:
     path: str
     body: bytes
-    headers: dict[str, str]
+    headers: Mapping[str, str]
 
     def payload(self) -> dict[str, object]:
         return dict(json.loads(self.body))
@@ -39,6 +40,9 @@ class LocalEndpoint:
     def __init__(self, responder: HttpResponder) -> None:
         endpoint = self
 
+        # BaseHTTPRequestHandler is http.server's mandated extension point:
+        # serving a local endpoint requires subclassing it, and the subclass
+        # only adapts the raw request into the responder protocol.
         @final
         class RecordingHandler(BaseHTTPRequestHandler):
             @override
@@ -46,8 +50,15 @@ class LocalEndpoint:
                 return None
 
             def do_POST(self) -> None:
-                length = int(self.headers.get("Content-Length", "0"))
-                body = self.rfile.read(length)
+                match self.headers.get("Content-Length"):
+                    case str() as raw_length if raw_length.isdecimal():
+                        body = self.rfile.read(int(raw_length))
+                    case _:
+                        # A missing or malformed Content-Length is corruption
+                        # from the code under test, not an empty request:
+                        # reject it instead of silently reading zero bytes.
+                        self.send_error(HTTPStatus.LENGTH_REQUIRED)
+                        return
                 headers = dict(self.headers.items())
                 endpoint.requests.append(ReceivedRequest(self.path, body, headers))
                 status, reply_headers, payload = responder(body, headers)
@@ -67,8 +78,7 @@ class LocalEndpoint:
     @property
     def url(self) -> str:
         host, port = self._server.server_address[:2]
-        host_text = cast("str", host)
-        return f"http://{host_text}:{port}/v1"
+        return f"http://{host!s}:{port}/v1"
 
     def __enter__(self) -> Self:
         return self

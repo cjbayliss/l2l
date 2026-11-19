@@ -130,7 +130,7 @@ extra_checks = true
 # hypothesis's @given decorator is not precisely typed, so the decorated
 # property-test functions unavoidably contain Any.
 [[tool.mypy.overrides]]
-module = ["test_maybe", "test_properties"]
+module = ["test_monads", "test_properties"]
 disallow_any_decorated = false
 
 [build-system]

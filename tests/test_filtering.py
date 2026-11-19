@@ -2,12 +2,17 @@
 
 import re
 
-from l2l.config.parsing import parse_filter_table
-from l2l.config.resolution import resolve_filter_settings
-from l2l.errors import ConfigError, describe
+from l2l.config.documents import parse_document, parse_filter_table
+from l2l.errors import describe
 from l2l.filtering import (
+    DuplicateParagraphsFilter,
+    EmptiedFilterOutcome,
+    FilterRemoval,
+    FilterScript,
     FilterSettings,
-    FilterSpec,
+    KeptFilterOutcome,
+    PatternFilter,
+    ShortParagraphsFilter,
     duplicate_paragraph_removals,
     filter_paragraphs,
     removal_counts,
@@ -16,6 +21,11 @@ from l2l.filtering import (
 )
 from l2l.monads import Err, Ok
 lazy from l2l.config.models import DocumentResult
+lazy from l2l.json_values import JsonObject
+
+
+def parsed_document(document: JsonObject, path: str = "config.toml") -> DocumentResult:
+    return parse_document(path, document)
 
 
 def test_removal_helpers_normalize_whitespace() -> None:
@@ -31,27 +41,29 @@ def test_duplicate_paragraph_removals_drops_repeats_of_the_previous_only() -> No
     assert duplicate_paragraph_removals(("Only",)) == ()
 
 
-def test_spec_removals_handles_each_kind_and_pattern_fallback() -> None:
+def test_spec_removals_handles_each_kind() -> None:
     paragraphs = ("keep", "remove 12", "keep")
-    duplicate = FilterSpec("duplicate_paragraphs")
-    pattern = FilterSpec("pattern", pattern=re.compile(r"\d+"))
-    short = FilterSpec("short_paragraphs", minimum_characters=7)
+    duplicate = DuplicateParagraphsFilter()
+    pattern = PatternFilter(re.compile(r"\d+"))
+    short = ShortParagraphsFilter(7)
     assert spec_removals(duplicate, paragraphs) == ()
     assert spec_removals(pattern, paragraphs) == (1,)
     assert spec_removals(short, paragraphs) == (0, 2)
-    assert spec_removals(FilterSpec("pattern"), paragraphs) == ()
+    assert spec_removals(PatternFilter(re.compile(r"nomatch")), paragraphs) == ()
 
 
 def test_filter_paragraphs_composes_filters_and_canonicalizes_separators() -> None:
     text = "First\n\nDrop 12\n\n\nFirst\n\nFirst\n\nTiny\n\nLast paragraph"
-    outcome = filter_paragraphs(
+    verdict = filter_paragraphs(
         text,
         (
-            FilterSpec("duplicate_paragraphs"),
-            FilterSpec("pattern", pattern=re.compile(r"Drop|Tiny")),
-            FilterSpec("short_paragraphs", minimum_characters=5),
+            DuplicateParagraphsFilter(),
+            PatternFilter(re.compile(r"Drop|Tiny")),
+            ShortParagraphsFilter(5),
         ),
     )
+    assert isinstance(verdict, KeptFilterOutcome)
+    outcome = verdict.outcome
     assert outcome.text == "First\n\nFirst\n\nLast paragraph"
     assert outcome.paragraph_count == 6
     assert tuple((removal.index, removal.kind) for removal in outcome.removals) == (
@@ -63,7 +75,20 @@ def test_filter_paragraphs_composes_filters_and_canonicalizes_separators() -> No
         ("duplicate_paragraphs", 1),
         ("pattern", 2),
     )
-    assert filter_paragraphs("One\n\n\nTwo", ()).text == "One\n\nTwo"
+    kept = filter_paragraphs("One\n\n\nTwo", ())
+    assert isinstance(kept, KeptFilterOutcome)
+    assert kept.outcome.text == "One\n\nTwo"
+
+
+def test_filter_paragraphs_reports_an_emptied_document() -> None:
+    verdict = filter_paragraphs(
+        "Everything must go", (PatternFilter(re.compile(".*")),)
+    )
+    assert isinstance(verdict, EmptiedFilterOutcome)
+    assert verdict.outcome.text == ""
+    assert verdict.outcome.removals == (
+        FilterRemoval(0, "pattern", "Everything must go"),
+    )
 
 
 def test_parse_filter_table_accepts_script_and_all_filter_forms() -> None:
@@ -80,16 +105,20 @@ def test_parse_filter_table_accepts_script_and_all_filter_forms() -> None:
         },
     )
     assert isinstance(result, Ok)
-    assert result.value.script == ("python3", "clean chapter.py", "--fast")
+    assert result.value.script == FilterScript(
+        ("python3", "clean chapter.py", "--fast")
+    )
     assert result.value.filters == (
-        FilterSpec("duplicate_paragraphs"),
-        FilterSpec("duplicate_paragraphs"),
-        FilterSpec("pattern", pattern=re.compile("^advert")),
-        FilterSpec("short_paragraphs", minimum_characters=4),
+        DuplicateParagraphsFilter(),
+        DuplicateParagraphsFilter(),
+        PatternFilter(re.compile("^advert")),
+        ShortParagraphsFilter(4),
     )
 
     array_command = parse_filter_table("f", {"script": ["python3", "clean.py"]})
-    assert array_command == Ok(FilterSettings(script=("python3", "clean.py")))
+    assert array_command == Ok(
+        FilterSettings(script=FilterScript(("python3", "clean.py")))
+    )
 
 
 def test_parse_filter_table_rejects_invalid_tables_and_empty_settings() -> None:
@@ -97,8 +126,10 @@ def test_parse_filter_table_rejects_invalid_tables_and_empty_settings() -> None:
         (None, "must be a table"),
         ({"unknown": True}, "unknown key"),
         ({"filters": "duplicate_paragraphs"}, "filters must be an array"),
+        ({"filters": None}, "filters must be an array"),
         ({"filters": []}, "filters must not be empty"),
         ({}, "requires at least one"),
+        ({"script": None}, "script must be"),
         ({"script": []}, "script must be"),
         ({"script": [""]}, "script must be"),
         ({"script": ""}, "script must be"),
@@ -141,25 +172,36 @@ def test_parse_filter_table_rejects_invalid_filter_specs() -> None:
         assert message in describe(result.error)
 
 
-def test_resolve_filter_settings_reads_the_config_document() -> None:
-    doc: DocumentResult = Ok(
-        {"filter": {"filters": [{"kind": "short_paragraphs", "minimum_characters": 3}]}}
+def test_document_filter_parsing_reads_the_config_document() -> None:
+    document = parsed_document(
+        {
+            "target_language": "English",
+            "filter": {
+                "filters": [{"kind": "short_paragraphs", "minimum_characters": 3}]
+            },
+        }
     )
-    scripted: DocumentResult = Ok({"filter": {"script": ["python3", "selected.py"]}})
-    assert resolve_filter_settings("config.toml", doc) == Ok(
-        FilterSettings(filters=(FilterSpec("short_paragraphs", minimum_characters=3),))
+    scripted = parsed_document(
+        {"target_language": "English", "filter": {"script": ["python3", "selected.py"]}}
     )
-    assert resolve_filter_settings("config.toml", scripted) == Ok(
-        FilterSettings(script=("python3", "selected.py"))
+    without_filter = parsed_document({"target_language": "English"})
+    assert isinstance(document, Ok)
+    assert document.value.filter == FilterSettings(filters=(ShortParagraphsFilter(3),))
+    assert isinstance(scripted, Ok)
+    assert scripted.value.filter == FilterSettings(
+        script=FilterScript(("python3", "selected.py"))
     )
-    assert resolve_filter_settings("config.toml", Ok({})) == Ok(None)
+    assert isinstance(without_filter, Ok)
+    assert without_filter.value.filter == FilterSettings()
 
 
-def test_resolve_filter_settings_propagates_document_and_parse_errors() -> None:
-    failure: DocumentResult = Err(ConfigError("bad document"))
-    assert resolve_filter_settings("config.toml", failure) == failure
-    invalid = resolve_filter_settings(
-        "config.toml", Ok({"filter": {"filters": ["unknown"]}})
+def test_document_filter_parsing_propagates_parse_errors() -> None:
+    invalid = parsed_document(
+        {"target_language": "English", "filter": {"filters": ["unknown"]}}
     )
     assert isinstance(invalid, Err)
     assert "duplicate_paragraphs" in describe(invalid.error)
+
+    null_filter = parsed_document({"target_language": "English", "filter": None})
+    assert isinstance(null_filter, Err)
+    assert "[filter] must be a table" in describe(null_filter.error)

@@ -6,15 +6,28 @@ import argparse
 import os
 import sys
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial, reduce
 from types import MappingProxyType
-from typing import TYPE_CHECKING, TextIO, final, override
+from typing import TYPE_CHECKING, Final, TextIO, final, override
 
 from l2l import __version__
 from l2l.config import load_setup
+from l2l.config.documents import (
+    ConfigPath,
+    DefaultConfigPath,
+    ExplicitConfigPath,
+)
 from l2l.console import Console, StatusLine, toggle_verbose
-from l2l.context import Context, HttpRequest, HttpResponse, OpenHTTP
+from l2l.context import (
+    Cache,
+    CacheDisabled,
+    Context,
+    DirectoryCache,
+    HttpRequest,
+    HttpResponse,
+    OpenHTTP,
+)
 from l2l.effects import (
     SECONDS_PER_DAY,
     RunLog,
@@ -22,6 +35,7 @@ from l2l.effects import (
     cache_entry_paths,
     close_run_log,
     count_removed_file,
+    disabled_run_log,
     now,
     open_run_log,
     read_stdin,
@@ -38,7 +52,15 @@ from l2l.effects import (
 )
 from l2l.errors import TranslationError, describe, fail_config, fail_filter
 from l2l.filtering import (
+    EmptiedFilterOutcome,
     FilterOutcome,
+    FilterScript,
+    FilterScriptNotRun,
+    FilterScriptOutcome,
+    FilterScriptRan,
+    FilterVerdict,
+    KeptFilterOutcome,
+    NoFilterScript,
     filter_paragraphs,
     normalized_paragraph,
     removal_counts,
@@ -54,7 +76,6 @@ from l2l.http import chat, curl_open
 from l2l.keys import start_tab_listener
 from l2l.monads import (
     IO,
-    NOTHING,
     Err,
     Ok,
     Reference,
@@ -66,16 +87,27 @@ from l2l.monads import (
     io_pure,
     io_result,
     io_when_unit,
-    maybe_either,
+    new_reference,
+    result_map,
 )
 from l2l.pipeline import run_pipeline
 from l2l.report import plan_report, setup_report, setup_warnings
-from l2l.settings import UNSET, Arguments, Setup, Unset, build_settings, value_if_set
+from l2l.settings import Setup, build_settings
 from l2l.text import Translated, Usage
-lazy from l2l.exit_state import ExitKind, ExitState, exit_code
+lazy from l2l.exit_state import (
+    ExitKind,
+    ExitMessage,
+    ExitState,
+    SilentExit,
+    exit_code,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+
+
+DEFAULT_CONFIG_PATH: Final[ConfigPath] = DefaultConfigPath()
+DISABLED_CACHE: Final[Cache] = CacheDisabled()
 
 
 @final
@@ -84,6 +116,10 @@ class EarlyExitText(BaseException):
     text: str
 
 
+# argparse.Action is the framework's mandated extension point, and the
+# built-in --help/--version actions escape through SystemExit; raising
+# EarlyExitText instead lets parse_args turn --help and --version into
+# ordinary parsed results with the project's own exit-state handling.
 @final
 class HelpExitAction(argparse.Action):
     @override
@@ -110,11 +146,27 @@ class VersionExitAction(argparse.Action):
         raise EarlyExitText("l2l " + __version__)
 
 
+def non_negative_days(text: str) -> int:
+    try:
+        days = int(text)
+    except ValueError:
+        message = "must be a whole number of days"
+        raise argparse.ArgumentTypeError(message) from None
+
+    if days < 0:
+        message = "must be a non-negative number of days"
+        raise argparse.ArgumentTypeError(message)
+
+    return days
+
+
 def add_arguments(parser: argparse.ArgumentParser, default_glossary: str) -> None:
     parser.add_argument(
         "-c",
         "--config",
         metavar="FILE",
+        type=ExplicitConfigPath,
+        default=DEFAULT_CONFIG_PATH,
         help="TOML config file defining (default: $XDG_CONFIG_HOME/l2l/config.toml)",
     )
     parser.add_argument(
@@ -162,7 +214,7 @@ def add_arguments(parser: argparse.ArgumentParser, default_glossary: str) -> Non
     parser.add_argument(
         "--prune-cache",
         metavar="DAYS",
-        type=int,
+        type=non_negative_days,
         dest="prune_cache",
         help="delete cache entries older than DAYS days and exit; 0 deletes "
         "every entry",
@@ -170,7 +222,7 @@ def add_arguments(parser: argparse.ArgumentParser, default_glossary: str) -> Non
     parser.add_argument(
         "--prune-logs",
         metavar="DAYS",
-        type=int,
+        type=non_negative_days,
         dest="prune_logs",
         help="delete run logs older than DAYS days and exit; 0 deletes every log",
     )
@@ -229,74 +281,161 @@ def build_parser(default_glossary: str) -> argparse.ArgumentParser:
     return parser
 
 
-def default_glossary_file(environment: Mapping[str, str]) -> str:
-    return user_state_glossary_path(environment).run()
+@final
+@dataclass(frozen=True, slots=True)
+class TranslateCommand:
+    dry_run: bool
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class CheckConfigCommand:
+    pass
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class PruneCacheCommand:
+    days: int
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class PruneLogsCommand:
+    days: int
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class ExtractGlossaryCommand:
+    path: str
+
+
+type CliCommand = (
+    TranslateCommand
+    | CheckConfigCommand
+    | PruneCacheCommand
+    | PruneLogsCommand
+    | ExtractGlossaryCommand
+)
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class Arguments:
+    command: CliCommand
+    default_glossary: str
+    config: ConfigPath = DEFAULT_CONFIG_PATH
+    no_cache: bool = False
+    verbose: bool = False
+    print_log_path: bool = False
+    best_effort: bool = False
+    glossary: tuple[str, ...] = ()
+    no_structured_output: bool = False
+
+
+EMPTY_ENVIRONMENT: Final[Mapping[str, str]] = MappingProxyType({})
+
+
+def arguments_from_namespace(
+    parsed: argparse.Namespace, default_glossary: str
+) -> Result[Arguments, TranslationError]:
+    def with_command(command: CliCommand) -> Arguments:
+        return Arguments(
+            command=command,
+            default_glossary=default_glossary,
+            config=parsed.config,
+            no_cache=parsed.no_cache,
+            verbose=parsed.verbose,
+            print_log_path=parsed.print_log_path,
+            best_effort=parsed.best_effort,
+            glossary=tuple(parsed.glossary),
+            no_structured_output=parsed.no_structured_output,
+        )
+
+    return result_map(command_from_namespace(parsed), with_command)
 
 
 def parse_args(
-    arguments: Sequence[str], environment: Mapping[str, str] | None = None
-) -> Arguments:
-    resolved_environment: Mapping[str, str] = (
-        MappingProxyType({}) if environment is None else environment
-    )
-    parsed = arguments_from_namespace(
-        build_parser(default_glossary_file(resolved_environment)).parse_args(arguments)
-    )
-    return replace(parsed, default_glossary=default_glossary_file(resolved_environment))
+    arguments: Sequence[str],
+    environment: Mapping[str, str] = EMPTY_ENVIRONMENT,
+) -> IO[Result[Arguments, TranslationError]]:
+    def parsed_with(default_glossary: str) -> Result[Arguments, TranslationError]:
+        parsed = build_parser(default_glossary).parse_args(arguments)
+        return arguments_from_namespace(parsed, default_glossary)
 
-
-def arguments_from_namespace(parsed: argparse.Namespace) -> Arguments:
-    def provided[T](value: T | None) -> T | Unset:
-        return UNSET if value is None else value
-
-    return Arguments(
-        config=provided(parsed.config),
-        no_cache=parsed.no_cache,
-        verbose=parsed.verbose,
-        print_log_path=parsed.print_log_path,
-        check_config=parsed.check_config,
-        dry_run=parsed.dry_run,
-        prune_cache=provided(parsed.prune_cache),
-        prune_logs=provided(parsed.prune_logs),
-        best_effort=parsed.best_effort,
-        glossary=tuple(parsed.glossary),
-        extract_glossary=provided(parsed.extract_glossary),
-        no_structured_output=parsed.no_structured_output,
-    )
+    return io_map(user_state_glossary_path(environment), parsed_with)
 
 
 type ParsedArguments = Result[Arguments | EarlyExitText, TranslationError]
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class EmptySource:
+    pass
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class NonEmptySource:
+    text: str
+
+
+type SourceFromStdin = EmptySource | NonEmptySource
+
+
+def source_from_stdin(text: str) -> SourceFromStdin:
+    return NonEmptySource(text) if text.strip() else EmptySource()
 
 
 def exit_successfully_after_writing(_: None) -> ExitState:
     return ExitState(ExitKind.SUCCESS)
 
 
-def announce_nothing() -> IO[None]:
-    return io_pure(None)
-
-
-def active_mode_flags(parsed: Arguments) -> tuple[str, ...]:
+def active_mode_flags(parsed: argparse.Namespace) -> tuple[str, ...]:
+    # mode flags whose absence cannot be expressed by a default value
+    # without colliding with an explicit user choice
     return tuple(
         flag_name
         for flag_name, is_active in (
             ("--check-config", parsed.check_config),
-            ("--prune-cache", not isinstance(parsed.prune_cache, Unset)),
-            ("--prune-logs", not isinstance(parsed.prune_logs, Unset)),
-            ("--extract-glossary", not isinstance(parsed.extract_glossary, Unset)),
+            ("--prune-cache", parsed.prune_cache is not None),
+            ("--prune-logs", parsed.prune_logs is not None),
+            ("--extract-glossary", parsed.extract_glossary is not None),
             ("--dry-run", parsed.dry_run),
         )
         if is_active
     )
 
 
-def reject_exclusive_modes(parsed: Arguments) -> ParsedArguments:
+def command_from_namespace(
+    parsed: argparse.Namespace,
+) -> Result[CliCommand, TranslationError]:
     active = active_mode_flags(parsed)
     if len(active) > 1:
         return fail_config(
             "{} cannot be combined with {}".format(" ".join(active[:-1]), active[-1])
         )
-    return Ok(parsed)
+
+    match active:
+        case ("--check-config",):
+            return Ok(CheckConfigCommand())
+
+        case ("--prune-cache",):
+            return Ok(PruneCacheCommand(parsed.prune_cache))
+
+        case ("--prune-logs",):
+            return Ok(PruneLogsCommand(parsed.prune_logs))
+
+        case ("--extract-glossary",):
+            return Ok(ExtractGlossaryCommand(parsed.extract_glossary))
+
+        case ("--dry-run",):
+            return Ok(TranslateCommand(True))
+
+        case _:
+            return Ok(TranslateCommand(False))
 
 
 def parse_arguments(
@@ -304,11 +443,18 @@ def parse_arguments(
 ) -> IO[ParsedArguments]:
     def thunk() -> ParsedArguments:
         try:
-            return reject_exclusive_modes(parse_args(arguments, environment))
+            parsed = parse_args(arguments, environment).run()
         except EarlyExitText as early_exit:
             return Ok(early_exit)
         except SystemExit:
             return fail_config("invalid arguments; run l2l --help")
+
+        match parsed:
+            case Ok(value):
+                return Ok(value)
+
+            case Err(error):
+                return Err(error)
 
     return IO(thunk)
 
@@ -332,7 +478,9 @@ def with_loaded_setup(
     def use_setup(setup_result: Result[Setup, TranslationError]) -> IO[ExitState]:
         match setup_result:
             case Err(error):
-                return io_pure(ExitState(ExitKind.USAGE_ERROR, describe(error)))
+                return io_pure(
+                    ExitState(ExitKind.USAGE_ERROR, ExitMessage(describe(error)))
+                )
 
             case Ok(setup):
                 return program(setup)
@@ -347,8 +495,11 @@ def with_cache_directory(
     return io_bind(resolve_cache_directory(environment), program)
 
 
+NO_OP_FINALIZE: Final[IO[None]] = io_pure(None)
+
+
 def with_tab_listener[T](
-    console: Console, action: IO[T], finalize: IO[None] | None = None
+    console: Console, action: IO[T], finalize: IO[None] = NO_OP_FINALIZE
 ) -> IO[T]:
     def execute() -> T:
         def toggle() -> None:
@@ -359,20 +510,16 @@ def with_tab_listener[T](
             return action.run()
         finally:
             stop_listener.run()
-            if finalize is not None:
-                finalize.run()
+            finalize.run()
 
     return IO(execute)
 
 
-def announce_run_log(parsed: Arguments, console: Console, log: RunLog) -> IO[None]:
-    def announce_log_path(path: str) -> IO[None]:
-        return io_when_unit(
-            parsed.print_log_path,
-            console.log(f"l2l: log: {path}"),
-        )
-
-    return maybe_either(log.path, announce_log_path, announce_nothing)
+def announce_run_log(parsed: Arguments, console: Console, path: str) -> IO[None]:
+    return io_when_unit(
+        parsed.print_log_path,
+        console.log(f"l2l: log: {path}"),
+    )
 
 
 def main(
@@ -382,61 +529,85 @@ def main(
     stdout: TextIO,
     stderr: TextIO,
     clock: Callable[[], float],
-    open_http: OpenHTTP | None = None,
+    open_http: OpenHTTP,
     sleep: Sleep = time_sleep,
 ) -> IO[ExitState]:
-    opener = open_http if open_http is not None else curl_open_http(environment)
+    def after_parse(parsed_result: ParsedArguments) -> IO[ExitState]:
+        match parsed_result:
+            case Err(error):
+                return io_pure(
+                    ExitState(ExitKind.USAGE_ERROR, ExitMessage(describe(error)))
+                )
 
-    def after_parse(
-        parsed_result: ParsedArguments,
-    ) -> IO[ExitState]:
-        if isinstance(parsed_result, Err):
-            return io_pure(
-                ExitState(ExitKind.USAGE_ERROR, describe(parsed_result.error))
-            )
+            case Ok(value):
+                return with_parsed_value(value)
 
-        parsed = parsed_result.value
-
+    def with_parsed_value(parsed: Arguments | EarlyExitText) -> IO[ExitState]:
         if isinstance(parsed, EarlyExitText):
             return io_map(
                 write_stdout(stdout, parsed.text),
                 exit_successfully_after_writing,
             )
 
-        def translate_input(text: str) -> IO[ExitState]:
-            return run_main_program(
-                parsed, environment, text, stdout, stderr, clock, opener, sleep
-            )
-
-        if parsed.check_config:
-            return check_config_program(parsed, environment, stdout, stderr, clock)
-
-        if not isinstance(parsed.prune_cache, Unset):
-            return prune_cache_program(parsed, environment, stderr, clock)
-
-        if not isinstance(parsed.prune_logs, Unset):
-            return prune_logs_program(parsed, environment, stderr, clock)
-
-        if not isinstance(parsed.extract_glossary, Unset):
-            glossary_output_path = parsed.extract_glossary
-
-            def extract_glossary_from_input(text: str) -> IO[ExitState]:
-                return extract_glossary_program(
-                    parsed,
-                    glossary_output_path,
-                    environment,
-                    text,
-                    stderr,
-                    clock,
-                    opener,
-                    sleep,
-                )
-
-            return io_bind(read_stdin(stdin), extract_glossary_from_input)
-
-        return io_bind(read_stdin(stdin), translate_input)
+        return run_command(
+            parsed,
+            environment,
+            stdin,
+            stdout,
+            stderr,
+            clock,
+            open_http,
+            sleep,
+        )
 
     return io_bind(parse_arguments(arguments, environment), after_parse)
+
+
+def run_command(
+    parsed: Arguments,
+    environment: Mapping[str, str],
+    stdin: TextIO,
+    stdout: TextIO,
+    stderr: TextIO,
+    clock: Callable[[], float],
+    open_http: OpenHTTP,
+    sleep: Sleep,
+) -> IO[ExitState]:
+    def translate_input(source: SourceFromStdin) -> IO[ExitState]:
+        return run_main_program(
+            parsed, environment, source, stdout, stderr, clock, open_http, sleep
+        )
+
+    match parsed.command:
+        case CheckConfigCommand():
+            return check_config_program(parsed, environment, stdout, stderr, clock)
+
+        case PruneCacheCommand(days):
+            return prune_cache_program(days, parsed, environment, stderr, clock)
+
+        case PruneLogsCommand(days):
+            return prune_logs_program(days, parsed, environment, stderr, clock)
+
+        case ExtractGlossaryCommand(path):
+            return io_bind(
+                io_map(read_stdin(stdin), source_from_stdin),
+                lambda source: extract_glossary_program(
+                    parsed,
+                    path,
+                    environment,
+                    source,
+                    stderr,
+                    clock,
+                    open_http,
+                    sleep,
+                ),
+            )
+
+        case TranslateCommand():
+            return io_bind(
+                io_map(read_stdin(stdin), source_from_stdin),
+                translate_input,
+            )
 
 
 def with_console_io(
@@ -445,9 +616,14 @@ def with_console_io(
     verbose: bool = False,
 ) -> IO[ExitState]:
     def with_live(live: bool) -> IO[ExitState]:
-        return bound(
-            Console(stderr, StatusLine(stderr, live), verbose=Reference(verbose))
-        )
+        def with_verbose_reference(
+            verbose_reference: Reference[bool],
+        ) -> IO[ExitState]:
+            return bound(
+                Console(stderr, StatusLine(stderr, live), verbose=verbose_reference)
+            )
+
+        return io_bind(new_reference(verbose), with_verbose_reference)
 
     return io_bind(stream_isatty(stderr), with_live)
 
@@ -459,26 +635,27 @@ def build_context(
     clock: Callable[[], float],
     open_http: OpenHTTP,
     sleep: Sleep,
-    cache_directory: str = "",
-    use_cache: bool = False,
-    log: RunLog | None = None,
-) -> Context:
-    return Context(
-        config=setup.config,
-        settings=build_settings(),
-        use_cache=use_cache,
-        cache_directory=cache_directory,
-        console=console,
-        open_http=open_http,
-        log=log if log is not None else RunLog(NOTHING, clock),
-        clock=clock,
-        sleep=sleep,
-        best_effort=parsed.best_effort,
-        glossary_entries=setup.glossary_entries,
-        glossary_update_path=parsed.glossary[0] if parsed.glossary else None,
-        target_language=setup.target_language,
-        source_language=setup.source_language,
-        no_structured_output=parsed.no_structured_output,
+    log: RunLog,
+    cache: Cache = DISABLED_CACHE,
+) -> IO[Context]:
+    return io_map(
+        new_reference(frozenset[str]()),
+        lambda provider_blocklist: Context(
+            config=setup.config,
+            settings=build_settings(),
+            cache=cache,
+            console=console,
+            open_http=open_http,
+            log=log,
+            clock=clock,
+            sleep=sleep,
+            best_effort=parsed.best_effort,
+            glossary_entries=setup.glossary_entries,
+            target=setup.target,
+            source=setup.source,
+            no_structured_output=parsed.no_structured_output,
+            provider_blocklist=provider_blocklist,
+        ),
     )
 
 
@@ -500,48 +677,72 @@ def report_filter_outcome(console: Console, outcome: FilterOutcome) -> IO[None]:
     return reduce(io_and_then, (*summaries, *details), io_pure(None))
 
 
+def source_from_verdict(verdict: FilterVerdict) -> Result[str, TranslationError]:
+    match verdict:
+        case KeptFilterOutcome(outcome):
+            return Ok(outcome.text)
+
+        case EmptiedFilterOutcome():
+            return fail_filter(
+                "filtering removed all text; refusing to translate an empty document"
+            )
+
+
 def filter_source_text(
     setup: Setup, console: Console, text: str
 ) -> IO[Result[str, TranslationError]]:
     settings = setup.filter
-    if settings is None:
-        return io_result(Ok(text))
 
-    scripted: IO[Result[str, TranslationError]] = (
-        run_filter_script(settings.script, text)
-        if settings.script is not None
-        else io_result(Ok(text))
-    )
-
-    def after_script(
-        script_result: Result[str, TranslationError],
+    def complete_filtering(
+        script_text: str, script_report: IO[None]
     ) -> IO[Result[str, TranslationError]]:
-        match script_result:
+        verdict = (
+            filter_paragraphs(script_text, settings.filters)
+            if settings.filters
+            else KeptFilterOutcome(FilterOutcome(script_text, 0, ()))
+        )
+        reports = io_and_then(
+            script_report,
+            report_filter_outcome(console, verdict.outcome),
+        )
+        return io_and_then(reports, io_pure(source_from_verdict(verdict)))
+
+    def configured_script_output() -> IO[Result[FilterScriptOutcome, TranslationError]]:
+        match settings.script:
+            case FilterScript(command):
+                return io_map(
+                    run_filter_script(command, text),
+                    lambda outcome: result_map(
+                        outcome,
+                        lambda output_text: FilterScriptRan(text, output_text),
+                    ),
+                )
+
+            case NoFilterScript():
+                return io_result(Ok(FilterScriptNotRun(text)))
+
+    def with_verdict(
+        scripted_result: Result[FilterScriptOutcome, TranslationError],
+    ) -> IO[Result[str, TranslationError]]:
+        match scripted_result:
             case Err(error):
                 return io_result(Err(error))
-            case Ok(script_text):
-                outcome = filter_paragraphs(script_text, settings.filters)
-                filtered = (
-                    Ok(outcome.text)
-                    if outcome.text.strip()
-                    else fail_filter(
-                        "filtering removed all text; refusing to translate an "
-                        "empty document"
-                    )
-                )
-                script_report = (
-                    console.log(
-                        f"filter script: {len(text)} -> {len(script_text)} character(s)"
-                    )
-                    if settings.script is not None
-                    else io_pure(None)
-                )
-                reports = io_and_then(
-                    script_report, report_filter_outcome(console, outcome)
-                )
-                return io_and_then(reports, io_pure(filtered))
 
-    return io_bind(scripted, after_script)
+            case Ok(script_outcome):
+                match script_outcome:
+                    case FilterScriptNotRun(script_text):
+                        return complete_filtering(script_text, io_pure(None))
+
+                    case FilterScriptRan(input_text, output_text):
+                        return complete_filtering(
+                            output_text,
+                            console.log(
+                                f"filter script: {len(input_text)} -> "
+                                f"{len(output_text)} character(s)"
+                            ),
+                        )
+
+    return io_bind(configured_script_output(), with_verdict)
 
 
 def dry_run_program(
@@ -554,14 +755,23 @@ def dry_run_program(
     text: str,
     stdout: TextIO,
 ) -> IO[ExitState]:
-    planning_run_context = build_context(
-        parsed, setup, console, clock, open_http, sleep
-    )
-    return io_map(
-        write_stdout(
-            stdout, plan_report(planning_run_context, setup.passes, text) + "\n"
+    def with_run_context(run_context: Context) -> IO[ExitState]:
+        return io_map(
+            write_stdout(stdout, plan_report(run_context, setup.passes, text) + "\n"),
+            exit_successfully_after_writing,
+        )
+
+    return io_bind(
+        build_context(
+            parsed,
+            setup,
+            console,
+            clock,
+            open_http,
+            sleep,
+            disabled_run_log(clock),
         ),
-        exit_successfully_after_writing,
+        with_run_context,
     )
 
 
@@ -617,34 +827,28 @@ def prune_entry(
 def report_cache_prune(pruned: Result[int, TranslationError]) -> IO[ExitState]:
     match pruned:
         case Err(error):
-            return io_pure(ExitState(ExitKind.USAGE_ERROR, describe(error)))
+            return io_pure(
+                ExitState(ExitKind.USAGE_ERROR, ExitMessage(describe(error)))
+            )
 
         case Ok(count):
             noun = "entry" if count == 1 else "entries"
             return io_pure(
-                ExitState(ExitKind.SUCCESS, f"l2l: pruned {count} cache {noun}")
+                ExitState(
+                    ExitKind.SUCCESS,
+                    ExitMessage(f"l2l: pruned {count} cache {noun}"),
+                )
             )
 
 
 def prune_cache_program(
+    retention_days: int,
     parsed: Arguments,
     environment: Mapping[str, str],
     stderr: TextIO,
     clock: Callable[[], float],
 ) -> IO[ExitState]:
-    days = value_if_set(parsed.prune_cache)
-
     def with_console(console: Console) -> IO[ExitState]:
-        if days is None or days < 0:
-            return io_pure(
-                ExitState(
-                    ExitKind.USAGE_ERROR,
-                    "l2l: --prune-cache requires a non-negative number of days",
-                )
-            )
-
-        retention_days = days
-
         def prune(directory: str) -> IO[ExitState]:
             def with_entry_paths(
                 scanned: Result[tuple[str, ...], TranslationError],
@@ -673,34 +877,28 @@ def prune_cache_program(
 def report_log_prune(pruned: Result[int, TranslationError]) -> IO[ExitState]:
     match pruned:
         case Err(error):
-            return io_pure(ExitState(ExitKind.USAGE_ERROR, describe(error)))
+            return io_pure(
+                ExitState(ExitKind.USAGE_ERROR, ExitMessage(describe(error)))
+            )
 
         case Ok(count):
             noun = "log" if count == 1 else "logs"
             return io_pure(
-                ExitState(ExitKind.SUCCESS, f"l2l: pruned {count} run {noun}")
+                ExitState(
+                    ExitKind.SUCCESS,
+                    ExitMessage(f"l2l: pruned {count} run {noun}"),
+                )
             )
 
 
 def prune_logs_program(
+    retention_days: int,
     parsed: Arguments,
     environment: Mapping[str, str],
     stderr: TextIO,
     clock: Callable[[], float],
 ) -> IO[ExitState]:
-    days = value_if_set(parsed.prune_logs)
-
     def with_console(console: Console) -> IO[ExitState]:
-        if days is None or days < 0:
-            return io_pure(
-                ExitState(
-                    ExitKind.USAGE_ERROR,
-                    "l2l: --prune-logs requires a non-negative number of days",
-                )
-            )
-
-        retention_days = days
-
         def prune(cache_directory: str) -> IO[ExitState]:
             def with_log_paths(
                 scanned: Result[tuple[str, ...], TranslationError],
@@ -729,6 +927,26 @@ def prune_logs_program(
 def run_main_program(
     parsed: Arguments,
     environment: Mapping[str, str],
+    source: SourceFromStdin,
+    stdout: TextIO,
+    stderr: TextIO,
+    clock: Callable[[], float],
+    open_http: OpenHTTP,
+    sleep: Sleep,
+) -> IO[ExitState]:
+    match source:
+        case EmptySource():
+            return io_pure(ExitState(ExitKind.SUCCESS))
+
+        case NonEmptySource(text):
+            return run_translation_program(
+                parsed, environment, text, stdout, stderr, clock, open_http, sleep
+            )
+
+
+def run_translation_program(
+    parsed: Arguments,
+    environment: Mapping[str, str],
     text: str,
     stdout: TextIO,
     stderr: TextIO,
@@ -736,53 +954,45 @@ def run_main_program(
     open_http: OpenHTTP,
     sleep: Sleep,
 ) -> IO[ExitState]:
-    if not text.strip():
-        return io_pure(ExitState(ExitKind.SUCCESS))
-
     def run_with_setup(console: Console, setup: Setup) -> IO[ExitState]:
         def run_with_source(source_text: str) -> IO[ExitState]:
             warnings = log_setup_warnings(console, setup)
-            if parsed.dry_run:
-                return io_and_then(
-                    warnings,
-                    dry_run_program(
-                        parsed,
-                        setup,
-                        console,
-                        clock,
-                        open_http,
-                        sleep,
-                        source_text,
-                        stdout,
-                    ),
-                )
 
             def with_started(started: float) -> IO[ExitState]:
                 def run_in_cache_directory(cache_directory: str) -> IO[ExitState]:
                     def run_logged_pipeline(log: RunLog) -> IO[ExitState]:
-                        return io_and_then(
-                            announce_run_log(parsed, console, log),
-                            with_tab_listener(
-                                console,
-                                run_pipeline(
-                                    build_context(
-                                        parsed,
-                                        setup,
-                                        console,
-                                        clock,
-                                        open_http,
-                                        sleep,
-                                        cache_directory=cache_directory,
-                                        use_cache=not parsed.no_cache,
-                                        log=log,
+                        def with_run_context(run_context: Context) -> IO[ExitState]:
+                            return io_and_then(
+                                announce_run_log(parsed, console, log.path),
+                                with_tab_listener(
+                                    console,
+                                    run_pipeline(
+                                        run_context,
+                                        setup.passes,
+                                        source_text,
+                                        started,
+                                        stdout,
                                     ),
-                                    setup.passes,
-                                    source_text,
-                                    started,
-                                    stdout,
+                                    close_run_log(log),
                                 ),
-                                close_run_log(log),
+                            )
+
+                        return io_bind(
+                            build_context(
+                                parsed,
+                                setup,
+                                console,
+                                clock,
+                                open_http,
+                                sleep,
+                                log,
+                                cache=(
+                                    CacheDisabled()
+                                    if parsed.no_cache
+                                    else DirectoryCache(cache_directory)
+                                ),
                             ),
+                            with_run_context,
                         )
 
                     return io_bind(
@@ -791,14 +1001,33 @@ def run_main_program(
 
                 return with_cache_directory(environment, run_in_cache_directory)
 
-            return io_and_then(warnings, io_bind(now(clock), with_started))
+            match parsed.command:
+                case TranslateCommand(dry_run=True):
+                    return io_and_then(
+                        warnings,
+                        dry_run_program(
+                            parsed,
+                            setup,
+                            console,
+                            clock,
+                            open_http,
+                            sleep,
+                            source_text,
+                            stdout,
+                        ),
+                    )
+
+                case _:
+                    return io_and_then(warnings, io_bind(now(clock), with_started))
 
         def with_filtered_text(
             filtered: Result[str, TranslationError],
         ) -> IO[ExitState]:
             match filtered:
                 case Err(error):
-                    return io_pure(ExitState(ExitKind.RUNTIME_ERROR, describe(error)))
+                    return io_pure(
+                        ExitState(ExitKind.RUNTIME_ERROR, ExitMessage(describe(error)))
+                    )
                 case Ok(filtered_text):
                     return run_with_source(filtered_text)
 
@@ -819,13 +1048,17 @@ def write_extracted_glossary(
 ) -> IO[ExitState]:
     match reply_result:
         case Err(error):
-            return io_pure(ExitState(ExitKind.RUNTIME_ERROR, describe(error)))
+            return io_pure(
+                ExitState(ExitKind.RUNTIME_ERROR, ExitMessage(describe(error)))
+            )
 
         case Ok(reply):
             reply_entries = parse_model_glossary_reply(reply.text, output_path)
             match reply_entries:
                 case Err(error):
-                    return io_pure(ExitState(ExitKind.RUNTIME_ERROR, describe(error)))
+                    return io_pure(
+                        ExitState(ExitKind.RUNTIME_ERROR, ExitMessage(describe(error)))
+                    )
 
                 case Ok(entries):
                     merged = integrate_glossary_reply(setup.glossary_entries, entries)
@@ -836,15 +1069,20 @@ def write_extracted_glossary(
                         match written:
                             case Err(error):
                                 return io_pure(
-                                    ExitState(ExitKind.RUNTIME_ERROR, describe(error))
+                                    ExitState(
+                                        ExitKind.RUNTIME_ERROR,
+                                        ExitMessage(describe(error)),
+                                    )
                                 )
 
                             case Ok(_):
                                 return io_pure(
                                     ExitState(
                                         ExitKind.SUCCESS,
-                                        f"l2l: wrote {len(merged)} glossary entries "
-                                        f"to {output_path}",
+                                        ExitMessage(
+                                            f"l2l: wrote {len(merged)} "
+                                            f"glossary entries to {output_path}"
+                                        ),
                                     )
                                 )
 
@@ -858,14 +1096,14 @@ def extract_glossary_program(
     parsed: Arguments,
     output_path: str,
     environment: Mapping[str, str],
-    text: str,
+    source: SourceFromStdin,
     stderr: TextIO,
     clock: Callable[[], float],
     open_http: OpenHTTP,
     sleep: Sleep,
 ) -> IO[ExitState]:
     def extract_reply(
-        run_context: Context, setup: Setup
+        text: str, run_context: Context, setup: Setup
     ) -> IO[Result[Translated, TranslationError]]:
         return with_tab_listener(
             run_context.console,
@@ -873,7 +1111,7 @@ def extract_glossary_program(
                 run_context,
                 run_context.settings.glossary_extraction_instruction,
                 extraction_user_message(
-                    setup.target_language,
+                    setup.target.text,
                     text,
                 ),
                 run_context.config.model,
@@ -886,22 +1124,34 @@ def extract_glossary_program(
         )
 
     def run_with_setup(console: Console, setup: Setup) -> IO[ExitState]:
-        if not text.strip():
-            return io_pure(
-                ExitState(
-                    ExitKind.USAGE_ERROR,
-                    "l2l: --extract-glossary requires text on stdin",
+        match source:
+            case EmptySource():
+                return io_pure(
+                    ExitState(
+                        ExitKind.USAGE_ERROR,
+                        ExitMessage("l2l: --extract-glossary requires text on stdin"),
+                    )
                 )
-            )
 
-        run_context = build_context(parsed, setup, console, clock, open_http, sleep)
-        return io_and_then(
-            log_setup_warnings(console, setup),
-            io_bind(
-                extract_reply(run_context, setup),
-                partial(write_extracted_glossary, output_path, setup),
-            ),
-        )
+            case NonEmptySource(text):
+                return io_bind(
+                    build_context(
+                        parsed,
+                        setup,
+                        console,
+                        clock,
+                        open_http,
+                        sleep,
+                        disabled_run_log(clock),
+                    ),
+                    lambda run_context: io_and_then(
+                        log_setup_warnings(console, setup),
+                        io_bind(
+                            extract_reply(text, run_context, setup),
+                            partial(write_extracted_glossary, output_path, setup),
+                        ),
+                    ),
+                )
 
     def with_console(console: Console) -> IO[ExitState]:
         return with_loaded_setup(
@@ -916,24 +1166,30 @@ def extract_glossary_program(
 
 
 def cli() -> None:
+    environment = dict(os.environ)
     state: ExitState
     try:
         state = main(
             sys.argv[1:],
-            dict(os.environ),
+            environment,
             sys.stdin,
             sys.stdout,
             sys.stderr,
             time.time,
+            curl_open_http(environment),
         ).run()
     except KeyboardInterrupt:
-        state = ExitState(ExitKind.INTERRUPTED, "l2l: interrupted")
+        state = ExitState(ExitKind.INTERRUPTED, ExitMessage("l2l: interrupted"))
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         state = ExitState(ExitKind.BROKEN_PIPE)
 
-    if state.message is not None:
-        print(state.message, file=sys.stderr)
+    match state.message:
+        case SilentExit():
+            pass
+
+        case ExitMessage(text):
+            print(text, file=sys.stderr)
     sys.exit(exit_code(state.kind))
 
 

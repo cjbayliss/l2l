@@ -6,101 +6,125 @@ import io
 import json
 import threading
 import time
-from typing import TYPE_CHECKING, cast, final
+from typing import TYPE_CHECKING, Final, Protocol, final, runtime_checkable
+lazy from collections.abc import Callable
 
 import pycurl
 
 from l2l.console import Console, StatusLine
-from l2l.context import Context, HttpRequest, HttpResponse, OpenHTTP
-from l2l.effects import RunLog, Sleep
+from l2l.context import (
+    CacheDisabled,
+    Context,
+    DirectoryCache,
+    HttpRequest,
+    HttpResponse,
+    OpenHTTP,
+)
+from l2l.effects import RunLog, Sleep, disabled_run_log
 from l2l.errors import TranslationError, fail_http
 from l2l.http import CurlResponse
+from l2l.languages import parse_source_language, parse_target_language
 from l2l.monads import (
     IO,
-    NOTHING,
     Ok,
     Result,
     fold_io,
     io_result,
+    new_reference,
     write_reference,
 )
+from l2l.prompts import ParagraphTolerance, ParagraphToleranceWithin
 from l2l.settings import (
+    DEFAULT_PARAGRAPH_TOLERANCE,
     Config,
+    ParagraphsPerCall,
     PassDefinition,
-    PassMode,
+    PassOperation,
+    TranslateOperation,
+    UpdateGlossaryOperation,
     build_settings,
-    paragraph_tolerance,
 )
 lazy from l2l.glossary import GlossaryEntry
 lazy from l2l.json_values import JsonObject
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
+
+
+DEFAULT_PASS_OPERATION: Final[PassOperation] = TranslateOperation()
 
 
 def translate_pass(
     name: str = "translate",
     ascii_output: bool = False,
-    ensure_paragraphs: bool | int = False,
+    paragraph_tolerance: ParagraphTolerance = DEFAULT_PARAGRAPH_TOLERANCE,
     retranslate_untranslated: bool = False,
+    target_language: str = "English",
 ) -> PassDefinition:
     return PassDefinition(
-        name,
-        "T.",
-        "translate",
-        {},
-        None,
-        ascii_output,
-        ensure_paragraphs,
-        retranslate_untranslated,
-        unit_paragraph_tolerance=paragraph_tolerance(ensure_paragraphs),
-        pass_paragraph_tolerance=paragraph_tolerance(ensure_paragraphs),
+        name=name,
+        instruction="T.",
+        operation=TranslateOperation(),
+        parameters={},
+        model="model-x",
+        ascii=ascii_output,
+        target=parse_target_language(target_language),
+        paragraph_tolerance=paragraph_tolerance,
+        retranslate_untranslated=retranslate_untranslated,
     )
 
 
 def single_paragraph_pass(
     name: str = "translate",
     retranslate_untranslated: bool = False,
-    mode: PassMode = "translate",
+    operation: PassOperation = DEFAULT_PASS_OPERATION,
+    target_language: str = "English",
 ) -> PassDefinition:
     return PassDefinition(
-        name,
-        "T.",
-        mode,
-        {},
-        None,
-        False,
-        False,
-        retranslate_untranslated,
-        unit_paragraph_tolerance=0,
-        pass_paragraph_tolerance=None,
-        paragraphs_per_call=1,
+        name=name,
+        instruction="T.",
+        operation=operation,
+        parameters={},
+        model="model-x",
+        ascii=False,
+        target=parse_target_language(target_language),
+        paragraph_tolerance=ParagraphToleranceWithin(0),
+        retranslate_untranslated=retranslate_untranslated,
+        paragraph_grouping=ParagraphsPerCall(1),
     )
 
 
 def update_pass(
-    name: str = "glossary", target_language: str | None = None
+    name: str = "glossary",
+    target_language: str = "English",
+    output_path: str = "glossary.json",
 ) -> PassDefinition:
     return PassDefinition(
-        name,
-        "Extract.",
-        "update_glossary",
-        {},
-        None,
-        False,
-        target_language=target_language,
+        name=name,
+        instruction="Extract.",
+        operation=UpdateGlossaryOperation(output_path),
+        parameters={},
+        model="model-x",
+        ascii=False,
+        target=parse_target_language(target_language),
     )
 
 
-def no_sleep(seconds: float) -> None:
-    return None
+def no_sleep(seconds: float) -> IO[None]:
+    return IO(lambda: None)
+
+
+# a disabled run log is inert, so one shared instance is safe for every fake
+# context that does not exercise logging
+DISABLED_RUN_LOG: Final = disabled_run_log(time.time)
 
 
 def make_sleep_recorder() -> tuple[Sleep, Callable[[], tuple[float, ...]]]:
     recorded: list[float] = []
 
-    def sleep(seconds: float) -> None:
+    def sleep(seconds: float) -> IO[None]:
         recorded.append(seconds)
+        return IO(lambda: None)
 
     def sleeps() -> tuple[float, ...]:
         return tuple(recorded)
@@ -108,17 +132,19 @@ def make_sleep_recorder() -> tuple[Sleep, Callable[[], tuple[float, ...]]]:
     return sleep, sleeps
 
 
-DONE_LINES: tuple[bytes, ...] = (b"data: [DONE]\n", b"\n")
+DONE_LINES: Final[tuple[bytes, ...]] = (b"data: [DONE]\n", b"\n")
 
 
 @final
 class FakeStreamResponse:
     def __init__(self, chunks: list[JsonObject], terminated: bool = True) -> None:
+        # fixture tables such as USAGE are MappingProxyType values, which the
+        # JSON encoder does not serialize natively
         frames = [
             line
             for chunk in chunks
             for line in (
-                b"data: " + json.dumps(chunk).encode("utf-8") + b"\n",
+                b"data: " + json.dumps(chunk, default=dict).encode("utf-8") + b"\n",
                 b"\n",
             )
         ]
@@ -141,7 +167,7 @@ class FakePlainResponse:
         self._body = body
 
     def body(self) -> IO[Result[bytes, TranslationError]]:
-        return io_result(Ok(json.dumps(self._body).encode("utf-8")))
+        return io_result(Ok(json.dumps(self._body, default=dict).encode("utf-8")))
 
     def consume[S](
         self,
@@ -151,6 +177,19 @@ class FakePlainResponse:
         return io_result(initial)
 
 
+def discard_bytes(data: bytes) -> None:
+    return None
+
+
+@runtime_checkable
+class ByteSink(Protocol):
+    def __call__(self, data: bytes) -> None: ...
+
+
+def byte_sink(value: object) -> Callable[[bytes], None]:
+    return value if isinstance(value, ByteSink) else discard_bytes
+
+
 @final
 class FakeCurl:
     def __init__(
@@ -158,37 +197,42 @@ class FakeCurl:
         status: int = 200,
         headers: tuple[bytes, ...] = (),
         chunks: tuple[bytes, ...] = (),
-        error: Exception | None = None,
+        errors: tuple[Exception, ...] = (),
         stages: tuple[tuple[int, tuple[bytes, ...], tuple[bytes, ...]], ...] = (),
     ) -> None:
         self.status = status
         self.headers = headers
         self.chunks = chunks
-        self.error = error
+        self.errors = errors
         self.stages = stages
         self.options: dict[int, object] = {}
+        self.on_header: Callable[[bytes], None] = discard_bytes
+        self.on_chunk: Callable[[bytes], None] = discard_bytes
         self.performed = 0
         self.closed = False
 
     def setopt(self, option: int, value: object) -> None:
         self.options[option] = value
+        if option == pycurl.HEADERFUNCTION:
+            self.on_header = byte_sink(value)
+
+        if option == pycurl.WRITEFUNCTION:
+            self.on_chunk = byte_sink(value)
 
     def perform(self) -> None:
         self.performed += 1
-        on_header = cast("Callable[[bytes], None]", self.options[pycurl.HEADERFUNCTION])
-        on_chunk = cast("Callable[[bytes], None]", self.options[pycurl.WRITEFUNCTION])
         responses = self.stages or ((self.status, self.headers, self.chunks),)
         for stage_status, stage_headers, stage_chunks in responses:
             for line in stage_headers:
-                on_header(line)
+                self.on_header(line)
 
             for chunk in stage_chunks:
-                on_chunk(chunk)
+                self.on_chunk(chunk)
 
             self.status = stage_status
 
-        if self.error is not None:
-            raise self.error
+        if self.errors:
+            raise self.errors[0]
 
     def getinfo(self, info: int) -> int:
         return self.status
@@ -218,7 +262,7 @@ def sse_bytes(chunks: list[JsonObject]) -> tuple[bytes, ...]:
             line
             for chunk in chunks
             for line in (
-                b"data: " + json.dumps(chunk).encode("utf-8") + b"\n",
+                b"data: " + json.dumps(chunk, default=dict).encode("utf-8") + b"\n",
                 b"\n",
             )
         )
@@ -244,20 +288,19 @@ class FakeHttp:
         return Ok(self.responses[index])
 
 
+def default_terminal_size() -> tuple[int, int]:
+    return 80, 24
+
+
 def make_console(
     live: bool = False,
-    term_size: Callable[[], tuple[int, int]] | None = None,
+    term_size: Callable[[], tuple[int, int]] = default_terminal_size,
 ) -> tuple[Console, io.StringIO]:
     stream = io.StringIO()
-
-    def default_size() -> tuple[int, int]:
-        return 80, 24
-
-    size = term_size if term_size is not None else default_size
     console = Console(
         stream,
         StatusLine(stream, live=live),
-        term_size=lambda: IO(size),
+        term_size=lambda: IO(term_size),
     )
     return console, stream
 
@@ -266,15 +309,13 @@ def make_context(
     console: Console,
     open_http: OpenHTTP,
     cache_directory: str = "",
-    use_cache: bool = False,
     maximum_tokens: int = 100000,
-    log: RunLog | None = None,
+    log: RunLog = DISABLED_RUN_LOG,
     verbose: bool = False,
     clock: Callable[[], float] = time.time,
     sleep: Sleep = no_sleep,
     best_effort: bool = False,
     glossary_entries: tuple[GlossaryEntry, ...] = (),
-    glossary_update_path: str | None = None,
     target_language: str = "English",
     source_language: str = "auto",
 ) -> Context:
@@ -290,18 +331,17 @@ def make_context(
     return Context(
         config=config,
         settings=build_settings(),
-        use_cache=use_cache,
-        cache_directory=cache_directory,
+        cache=(DirectoryCache(cache_directory) if cache_directory else CacheDisabled()),
         console=console,
         open_http=open_http,
-        log=log if log is not None else RunLog(NOTHING, clock),
+        log=log,
         clock=clock,
         sleep=sleep,
         best_effort=best_effort,
         glossary_entries=glossary_entries,
-        glossary_update_path=glossary_update_path,
-        target_language=target_language,
-        source_language=source_language,
+        target=parse_target_language(target_language),
+        source=parse_source_language(source_language),
+        provider_blocklist=new_reference(frozenset[str]()).run(),
     )
 
 

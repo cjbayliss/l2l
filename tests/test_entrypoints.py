@@ -4,10 +4,11 @@ import runpy
 import subprocess
 import sys
 from pathlib import Path
+from typing import Final
 
 import pytest
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT: Final = Path(__file__).resolve().parent.parent
 
 
 def test_python_dash_m_l2l_prints_help() -> None:

@@ -5,7 +5,8 @@ import json
 import os
 import sys
 import time
-from typing import TYPE_CHECKING, NoReturn
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, NoReturn
 lazy from collections.abc import Mapping
 lazy from pathlib import Path
 
@@ -19,11 +20,18 @@ from fakes import (
 )
 
 from l2l import __version__, cli, effects, pipeline
+from l2l.cli import (
+    Arguments,
+    ExtractGlossaryCommand,
+    PruneLogsCommand,
+    TranslateCommand,
+)
 from l2l.config import setup as config_setup
+from l2l.config.documents import ConfigPath, DefaultConfigPath, ExplicitConfigPath
+from l2l.effects import FileAgeFailure, FileAgeProblem, FileDisappeared
 from l2l.errors import FileError, TranslationError, describe, fail_http
-from l2l.exit_state import ExitKind, ExitState
+from l2l.exit_state import ExitKind, ExitState, exit_message_text
 from l2l.monads import IO, Err, Ok, Result, io_pure, io_result
-from l2l.settings import Arguments, Unset
 lazy from l2l.json_values import JsonObject
 
 if TYPE_CHECKING:
@@ -31,11 +39,10 @@ if TYPE_CHECKING:
 
 
 def final_message(state: ExitState) -> str:
-    assert state.message is not None
-    return state.message
+    return exit_message_text(state.message)
 
 
-CONFIG_TEXT = (
+CONFIG_TEXT: Final = (
     'target_language = "English"\n'
     "\n[api]\n"
     'base_url = "http://endpoint.test/v1"\n'
@@ -47,18 +54,22 @@ CONFIG_TEXT = (
     'instruction = "Translate to {target_language}."'
 )
 
-USAGE = {"prompt_tokens": 5, "completion_tokens": 6, "cost": 0.2}
+USAGE: Final = MappingProxyType(
+    {"prompt_tokens": 5, "completion_tokens": 6, "cost": 0.2}
+)
 
 
 @pytest.fixture(autouse=True)
 def isolate_user_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     def absent_config_path(
-        requested: object, _environment: Mapping[str, str]
+        selection: ConfigPath, _environment: Mapping[str, str]
     ) -> IO[str]:
-        if isinstance(requested, str) and requested.strip():
-            return io_pure(requested)
+        match selection:
+            case ExplicitConfigPath(path):
+                return io_pure(path)
 
-        return io_pure(str(tmp_path / "absent-config.toml"))
+            case DefaultConfigPath():
+                return io_pure(str(tmp_path / "absent-config.toml"))
 
     monkeypatch.setattr(config_setup, "resolve_config_path", absent_config_path)
 
@@ -121,6 +132,15 @@ def test_missing_config_fails_with_error(tmp_path: Path) -> None:
     assert "could not read" in final_message(state)
 
 
+def test_blank_config_file_name_fails_instead_of_using_defaults(
+    tmp_path: Path,
+) -> None:
+    state, stdout, _stderr = run_l2l(tmp_path, ["-c", "   "])
+    assert state.kind is ExitKind.USAGE_ERROR
+    assert stdout == ""
+    assert "could not read" in final_message(state)
+
+
 def test_missing_target_language_exits_two(tmp_path: Path) -> None:
     config_path = tmp_path / "no-language.toml"
     config_path.write_text(CONFIG_TEXT.replace('target_language = "English"\n', ""))
@@ -176,7 +196,7 @@ def test_check_config_prints_report_and_exits(tmp_path: Path) -> None:
 
 def test_check_config_reports_setup_errors(tmp_path: Path) -> None:
     broken = tmp_path / "broken.toml"
-    broken.write_text("[api]\nunknown_key = 1\n")
+    broken.write_text('target_language = "English"\n\n[api]\nunknown_key = 1\n')
     state, stdout, _stderr = run_l2l(tmp_path, ["-c", str(broken), "--check-config"])
     assert state.kind is ExitKind.USAGE_ERROR
     assert stdout == ""
@@ -241,7 +261,7 @@ def test_prune_cache_rejects_negative_days(tmp_path: Path) -> None:
         ],
     )
     assert state.kind is ExitKind.USAGE_ERROR
-    assert "non-negative" in final_message(state)
+    assert "invalid arguments" in final_message(state)
 
 
 def test_prune_cache_reports_scan_failure(
@@ -282,9 +302,13 @@ def test_prune_cache_reports_age_failure(
 
     def failing_file_age(
         path: str, now_value: float
-    ) -> IO[Result[float, TranslationError]]:
+    ) -> IO[Result[float, FileAgeFailure]]:
         return io_result(
-            Err(FileError(path, "read the age of", "[Errno 13] Permission denied"))
+            Err(
+                FileAgeProblem(
+                    FileError(path, "read the age of", "[Errno 13] Permission denied")
+                )
+            )
         )
 
     monkeypatch.setattr(effects, "file_age", failing_file_age)
@@ -301,6 +325,33 @@ def test_prune_cache_reports_age_failure(
     assert state.kind is ExitKind.USAGE_ERROR
     assert "could not read the age of" in final_message(state)
     assert "pruned" not in stderr
+
+
+def test_prune_cache_treats_file_disappearance_as_no_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_directory = tmp_path / "xdg-cache" / "l2l"
+    cache_directory.mkdir(parents=True)
+    (cache_directory / "vanished.txt").write_text("old", encoding="utf-8")
+
+    def disappearing_file_age(
+        path: str, now_value: float
+    ) -> IO[Result[float, FileAgeFailure]]:
+        return io_result(Err(FileDisappeared()))
+
+    monkeypatch.setattr(effects, "file_age", disappearing_file_age)
+
+    state, _, _stderr = run_l2l(
+        tmp_path,
+        [
+            "-c",
+            str(tmp_path),
+            "--prune-cache",
+            "7",
+        ],
+    )
+    assert state.kind is ExitKind.SUCCESS
+    assert "pruned 0 cache entr" in final_message(state)
 
 
 def test_prune_cache_reports_removal_failure(
@@ -617,12 +668,12 @@ def test_translation_request_carries_glossary_block(tmp_path: Path) -> None:
 
 
 def glossary_substitution_config(
-    options_setting: str | None, pass_setting: str | None
+    options_setting: str = "", pass_setting: str = ""
 ) -> str:
     config = CONFIG_TEXT
-    if options_setting is not None:
+    if options_setting:
         config += "\n[options]\n" + f"substitute_glossary_terms = {options_setting}\n"
-    if pass_setting is not None:
+    if pass_setting:
         config = config.replace(
             'instruction = "Translate to {target_language}."',
             'instruction = "Translate to {target_language}."\n'
@@ -668,7 +719,7 @@ def run_glossary_substitution_request(
 
 def test_translation_request_substitutes_glossary_terms(tmp_path: Path) -> None:
     http, _state, _stdout = run_glossary_substitution_request(
-        tmp_path, glossary_substitution_config("true", None)
+        tmp_path, glossary_substitution_config("true")
     )
     payload = json.loads(http.requests[0].body.decode("utf-8"))
     system = payload["messages"][0]["content"]
@@ -681,7 +732,7 @@ def test_translation_request_substitutes_glossary_terms(tmp_path: Path) -> None:
 
 def test_translation_request_without_substitution_keeps_source(tmp_path: Path) -> None:
     http, _state, _stdout = run_glossary_substitution_request(
-        tmp_path, glossary_substitution_config(None, None)
+        tmp_path, glossary_substitution_config()
     )
     payload = json.loads(http.requests[0].body.decode("utf-8"))
     user = payload["messages"][1]["content"]
@@ -882,7 +933,7 @@ def test_extract_glossary_ignores_pipeline_passes(tmp_path: Path) -> None:
     ]
 
 
-UPDATE_GLOSSARY_CONFIG_TEXT = CONFIG_TEXT.replace(
+UPDATE_GLOSSARY_CONFIG_TEXT: Final = CONFIG_TEXT.replace(
     '\n[pass.translate]\nmode = "translate"\n'
     'instruction = "Translate to {target_language}."',
     "\n[pass.glossary]\n"
@@ -1340,7 +1391,7 @@ def test_prune_logs_rejects_negative_days(tmp_path: Path) -> None:
         ],
     )
     assert state.kind is ExitKind.USAGE_ERROR
-    assert "non-negative" in final_message(state)
+    assert "invalid arguments" in final_message(state)
 
 
 def test_cli_exits_with_program_code(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1384,13 +1435,22 @@ def test_cli_handles_broken_pipe(monkeypatch: pytest.MonkeyPatch) -> None:
     assert exits == [141]
 
 
+def test_parse_args_without_config_selects_the_default_explicitly() -> None:
+    parsed = cli.parse_args([]).run()
+    assert isinstance(parsed, Ok)
+    assert parsed.value.config == DefaultConfigPath()
+
+
 def test_parse_args_defaults_and_short_flags() -> None:
-    defaults = cli.parse_args(["-c", "cfg.toml", "--no-cache", "-v"])
-    assert defaults.config == "cfg.toml"
-    assert defaults.no_cache
-    assert defaults.verbose
-    assert isinstance(defaults.prune_logs, Unset)
-    assert cli.parse_args(["-c", "cfg.toml", "--prune-logs", "0"]).prune_logs == 0
+    defaults = cli.parse_args(["-c", "cfg.toml", "--no-cache", "-v"]).run()
+    assert isinstance(defaults, Ok)
+    assert defaults.value.command == TranslateCommand(dry_run=False)
+    assert defaults.value.config == ExplicitConfigPath("cfg.toml")
+    assert defaults.value.no_cache
+    assert defaults.value.verbose
+    pruned = cli.parse_args(["-c", "cfg.toml", "--prune-logs", "0"]).run()
+    assert isinstance(pruned, Ok)
+    assert pruned.value.command == PruneLogsCommand(0)
 
     arguments = cli.parse_args(
         [
@@ -1405,27 +1465,34 @@ def test_parse_args_defaults_and_short_flags() -> None:
             "-n",
             "-v",
         ]
-    )
-    assert arguments.config == "cfg.toml"
-    assert arguments.glossary == ("first.json", "second.json")
-    assert arguments.best_effort
-    assert arguments.print_log_path
-    assert arguments.dry_run
-    assert arguments.verbose
+    ).run()
+    assert isinstance(arguments, Ok)
+    parsed = arguments.value
+    assert parsed.command == TranslateCommand(dry_run=True)
+    assert parsed.config == ExplicitConfigPath("cfg.toml")
+    assert parsed.glossary == ("first.json", "second.json")
+    assert parsed.best_effort
+    assert parsed.print_log_path
+    assert parsed.verbose
 
 
 def test_parse_args_glossary_and_extract_default_to_state_home() -> None:
     environment = {"XDG_STATE_HOME": "/xdg-state"}
-    glossary_only = cli.parse_args(["-c", "cfg.toml", "-g"], environment)
-    assert glossary_only.glossary == ("/xdg-state/l2l/glossary.json",)
-    assert glossary_only.default_glossary == "/xdg-state/l2l/glossary.json"
+    glossary_only = cli.parse_args(["-c", "cfg.toml", "-g"], environment).run()
+    assert isinstance(glossary_only, Ok)
+    assert glossary_only.value.glossary == ("/xdg-state/l2l/glossary.json",)
+    assert glossary_only.value.default_glossary == "/xdg-state/l2l/glossary.json"
 
-    extract_only = cli.parse_args(["-c", "cfg.toml", "-E"], environment)
-    assert extract_only.extract_glossary == "/xdg-state/l2l/glossary.json"
+    extract_only = cli.parse_args(["-c", "cfg.toml", "-E"], environment).run()
+    assert isinstance(extract_only, Ok)
+    assert extract_only.value.command == ExtractGlossaryCommand(
+        "/xdg-state/l2l/glossary.json"
+    )
 
-    without_flags = cli.parse_args(["-c", "cfg.toml"], environment)
-    assert without_flags.glossary == ()
-    assert isinstance(without_flags.extract_glossary, Unset)
+    without_flags = cli.parse_args(["-c", "cfg.toml"], environment).run()
+    assert isinstance(without_flags, Ok)
+    assert without_flags.value.glossary == ()
+    assert without_flags.value.command == TranslateCommand(dry_run=False)
 
 
 def test_extract_glossary_defaults_to_state_home(tmp_path: Path) -> None:
@@ -1764,6 +1831,6 @@ def test_check_config_shows_resolved_style_and_guidance(tmp_path: Path) -> None:
     assert "Write the translation in an informal register." in stdout
     assert (
         "output: paragraphs=approximate maximum_characters=300 "
-        "unit_tolerance=1 pass_tolerance=1" in stdout
+        "paragraph_tolerance=1" in stdout
     )
     assert "Keep each output paragraph to at most 300 characters." in stdout

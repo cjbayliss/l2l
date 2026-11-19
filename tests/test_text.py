@@ -3,13 +3,16 @@
 import pytest
 
 from l2l.http import build_chat_payload
+from l2l.languages import parse_source_language
 from l2l.messages import (
     unit_no_source_message,
     unit_passed_through_message,
     usage_line,
 )
-from l2l.monads import NOTHING, Just
+from l2l.monads import Err, Ok
 from l2l.plans import (
+    DraftText,
+    NoDraft,
     build_ascii_fix_user,
     build_ascii_retry_user,
     build_pass_user,
@@ -18,10 +21,22 @@ from l2l.plans import (
     script_mismatch_problem,
     unit_output_problem,
 )
-from l2l.settings import build_settings
+from l2l.prompts import (
+    CharacterLimit,
+    ParagraphToleranceDisabled,
+    ParagraphToleranceWithin,
+)
+from l2l.settings import ParagraphsPerCall, TokenBudgetGrouping, build_settings
 from l2l.text import (
+    VALIDATED_OUTPUT,
     AsciiDrop,
+    KnownScript,
+    RegroupingProblem,
+    ReportedUsage,
+    UnknownScript,
+    UnvalidatedOutput,
     Usage,
+    UsageNotReported,
     add_usage,
     cache_key,
     chars_per_token,
@@ -37,8 +52,7 @@ from l2l.text import (
     non_ascii_sample,
     paragraph_groups,
     paragraph_is_in_target_script,
-    parse_cost,
-    parse_tokens,
+    parse_reported_usage,
     regroup_by_plan,
     source_script,
     split_paragraphs,
@@ -71,21 +85,26 @@ def test_make_chunks_respects_budget_and_keeps_oversized_paragraphs() -> None:
 
 
 def test_paragraph_groups_follows_the_budget_when_grouping_is_zero() -> None:
-    assert paragraph_groups(("a", "b", "c"), 0, 2) == (("a", "b"), ("c",))
-    assert paragraph_groups(("a", "b"), 0, 10) == (("a", "b"),)
+    assert paragraph_groups(("a", "b", "c"), TokenBudgetGrouping(), 2) == (
+        ("a", "b"),
+        ("c",),
+    )
+    assert paragraph_groups(("a", "b"), TokenBudgetGrouping(), 10) == (("a", "b"),)
 
 
 def test_paragraph_groups_batches_n_paragraphs_per_call() -> None:
-    assert paragraph_groups(("a", "b", "c", "d", "e"), 2, 100) == (
+    assert paragraph_groups(("a", "b", "c", "d", "e"), ParagraphsPerCall(2), 100) == (
         ("a", "b"),
         ("c", "d"),
         ("e",),
     )
-    assert paragraph_groups(("a", "b", "c"), 3, 100) == (("a", "b", "c"),)
+    assert paragraph_groups(("a", "b", "c"), ParagraphsPerCall(3), 100) == (
+        ("a", "b", "c"),
+    )
 
 
 def test_paragraph_groups_splits_oversized_batches_to_the_budget() -> None:
-    assert paragraph_groups(("a", "longer", "b", "c"), 2, 2) == (
+    assert paragraph_groups(("a", "longer", "b", "c"), ParagraphsPerCall(2), 2) == (
         ("a",),
         ("longer",),
         ("b", "c"),
@@ -93,7 +112,11 @@ def test_paragraph_groups_splits_oversized_batches_to_the_budget() -> None:
 
 
 def test_paragraph_groups_single_paragraphs_per_call() -> None:
-    assert paragraph_groups(("a", "b", "c"), 1, 100) == (("a",), ("b",), ("c",))
+    assert paragraph_groups(("a", "b", "c"), ParagraphsPerCall(1), 100) == (
+        ("a",),
+        ("b",),
+        ("c",),
+    )
 
 
 def test_split_sentences() -> None:
@@ -119,8 +142,10 @@ def test_unit_separators() -> None:
 def test_regroup_by_plan() -> None:
     plan = (("a", "b"), ("c",))
     groups = regroup_by_plan(("a", "b", "c"), plan)
-    assert groups == Just((("a", "b"), ("c",)))
-    assert regroup_by_plan(("a", "b"), plan) == NOTHING
+    assert groups == Ok((("a", "b"), ("c",)))
+    assert regroup_by_plan(("a", "b"), plan) == Err(
+        RegroupingProblem(paragraph_count=2, planned_count=3)
+    )
 
 
 def test_estimate_tokens() -> None:
@@ -168,13 +193,13 @@ def test_to_ascii_mechanical() -> None:
 
 def test_drop_non_ascii_paths() -> None:
     character_map = build_settings().ascii_character_map
-    assert drop_non_ascii("fine", character_map, 3, 0) == ("fine", NOTHING)
-    fixed, drop = drop_non_ascii("café", character_map, 3, 0)
+    assert drop_non_ascii("fine", character_map, 3, 0) == ("fine", ())
+    fixed, drops = drop_non_ascii("café", character_map, 3, 0)
     assert fixed == "cafe"
-    assert drop == NOTHING
-    kept, drop = drop_non_ascii("a 中 b", character_map, 3, 1)
+    assert drops == ()
+    kept, drops = drop_non_ascii("a 中 b", character_map, 3, 1)
     assert kept == "a b"
-    assert drop == Just(AsciiDrop(1, "中", 3))
+    assert drops == (AsciiDrop(1, "中", 3),)
 
 
 def test_usage_add_accumulates_usages() -> None:
@@ -190,121 +215,149 @@ def test_usage_line_and_delta() -> None:
     assert line.startswith("Done: 30.0s")
 
 
-def test_parse_cost_falls_back_to_zero() -> None:
-    assert parse_cost(0.25) == 0.25
-    assert parse_cost(None) == 0.0
-    assert parse_cost("nope") == 0.0
-    assert parse_cost([]) == 0.0
-
-
-def test_parse_tokens_coerces_and_falls_back_to_zero() -> None:
-    assert parse_tokens(5) == 5
-    assert parse_tokens("12") == 12
-    assert parse_tokens(2.9) == 2
-    assert parse_tokens(True) == 0
-    assert parse_tokens(None) == 0
-    assert parse_tokens("nope") == 0
-
-
-def test_add_usage_accumulates() -> None:
-    total = add_usage(Usage(10, 5, 0.5), {"prompt_tokens": 4, "cost": 0.25})
-    assert total == Usage(14, 5, 0.75)
-    tolerated = add_usage(Usage(), {"cost": "bad"})
-    assert tolerated == Usage(0, 0, 0.0)
-
-
-def test_add_usage_tolerates_non_integer_token_reports() -> None:
-    total = add_usage(
-        Usage(1, 1, 0.0), {"prompt_tokens": "7", "completion_tokens": 2.5}
+def test_parse_reported_usage_parses_fields_and_drops_an_empty_report() -> None:
+    parsed = parse_reported_usage(
+        {"prompt_tokens": 4, "completion_tokens": "12", "cost": 0.25}
     )
-    assert total == Usage(8, 3, 0.0)
+    assert isinstance(parsed, Ok)
+    assert parsed.value.prompt_tokens == 4
+    assert parsed.value.completion_tokens == 12
+    assert parsed.value.cost == 0.25
+
+    # A report without any value is absent, not a zero-valued usage.
+    assert parse_reported_usage({"cost": "nope"}) == Err(UsageNotReported())
+    assert parse_reported_usage({}) == Err(UsageNotReported())
+
+
+def test_parse_reported_usage_keeps_explicit_zeroes() -> None:
+    assert parse_reported_usage({"prompt_tokens": 0}) == Ok(ReportedUsage())
+
+
+def test_parse_reported_usage_rejects_non_object_reports() -> None:
+    assert parse_reported_usage(None) == Err(UsageNotReported())
+    assert parse_reported_usage(5) == Err(UsageNotReported())
+    assert parse_reported_usage(["usage"]) == Err(UsageNotReported())
+
+
+def test_add_usage_accumulates_reported_fields() -> None:
+    total = add_usage(
+        Usage(10, 5, 0.5),
+        ReportedUsage(prompt_tokens=4, cost=0.25),
+    )
+    assert total == Usage(14, 5, 0.75)
+
+
+def test_add_usage_treats_missing_fields_as_zero() -> None:
+    total = add_usage(Usage(), ReportedUsage())
+    assert total == Usage(0, 0, 0.0)
 
 
 def test_build_chat_payload() -> None:
     payload = build_chat_payload("m", "s", "u", {"temperature": 1, "x": None})
     assert payload["model"] == "m"
     assert payload["temperature"] == 1
-    assert "x" not in payload
+    assert "x" in payload
+    assert payload["x"] is None
     messages = payload["messages"]
     assert isinstance(messages, tuple)
     assert messages[0] == {"role": "system", "content": "s"}
 
 
 def test_build_pass_user() -> None:
-    user = build_pass_user("src", "draft", " brief ")
+    user = build_pass_user("src", DraftText("draft"), " brief ")
     assert user == (
         "brief\n\nSource text:\n<<<SOURCE\nsrc\nSOURCE>>>\n\nCurrent draft:\ndraft"
     )
-    same = build_pass_user("src", "src", None)
+    same = build_pass_user("src", NoDraft(), "")
     assert same == "<<<SOURCE\nsrc\nSOURCE>>>"
-    blank = build_pass_user("src", None, "   ")
+    blank = build_pass_user("src", NoDraft(), "   ")
     assert blank == "<<<SOURCE\nsrc\nSOURCE>>>"
 
 
 def test_unit_output_problem_accepts_matching_reply() -> None:
     settings = build_settings()
-    problem = unit_output_problem("你好。\n\n世界。", "Hello.\n\nWorld.", settings, 0)
-    assert problem == NOTHING
+    problem = unit_output_problem(
+        "你好。\n\n世界。", "Hello.\n\nWorld.", settings, ParagraphToleranceWithin(0)
+    )
+    assert problem == VALIDATED_OUTPUT
 
 
 def test_unit_output_problem_skips_plausibility_without_source_words() -> None:
     settings = build_settings()
-    problem = unit_output_problem("！？。—", "Hello there, friend.", settings, 0)
-    assert problem == NOTHING
+    problem = unit_output_problem(
+        "！？。—", "Hello there, friend.", settings, ParagraphToleranceWithin(0)
+    )
+    assert problem == VALIDATED_OUTPUT
 
 
 def test_unit_output_problem_flags_empty_reply() -> None:
     settings = build_settings()
-    problem = unit_output_problem("你好。", "   ", settings, 0)
-    assert isinstance(problem, Just)
-    assert "empty" in problem.value
+    problem = unit_output_problem(
+        "你好。", "   ", settings, ParagraphToleranceWithin(0)
+    )
+    assert isinstance(problem, UnvalidatedOutput)
+    assert "empty" in problem.problem
 
 
 def test_unit_output_problem_flags_paragraph_mismatch() -> None:
     settings = build_settings()
-    extra = unit_output_problem("你好。", "Hello.\n\nWorld.", settings, 0)
-    assert isinstance(extra, Just)
-    assert "has 2 paragraph(s) but the source has 1" in extra.value
-    missing = unit_output_problem("你好。\n\n世界。", "Hello.", settings, 0)
-    assert isinstance(missing, Just)
-    assert "has 1 paragraph(s) but the source has 2" in missing.value
+    extra = unit_output_problem(
+        "你好。", "Hello.\n\nWorld.", settings, ParagraphToleranceWithin(0)
+    )
+    assert isinstance(extra, UnvalidatedOutput)
+    assert "has 2 paragraph(s) but the source has 1" in extra.problem
+    missing = unit_output_problem(
+        "你好。\n\n世界。", "Hello.", settings, ParagraphToleranceWithin(0)
+    )
+    assert isinstance(missing, UnvalidatedOutput)
+    assert "has 1 paragraph(s) but the source has 2" in missing.problem
 
 
 def test_unit_output_problem_skips_count_when_disabled() -> None:
     settings = build_settings()
-    problem = unit_output_problem("你好。", "Hello.\n\nWorld.", settings, None)
-    assert problem == NOTHING
+    problem = unit_output_problem(
+        "你好。", "Hello.\n\nWorld.", settings, ParagraphToleranceDisabled()
+    )
+    assert problem == VALIDATED_OUTPUT
 
 
 def test_unit_output_problem_applies_tolerance() -> None:
     settings = build_settings()
     within = unit_output_problem(
-        "你好。\n\n世界。", "One.\n\nTwo.\n\nThree.", settings, 1
+        "你好。\n\n世界。",
+        "One.\n\nTwo.\n\nThree.",
+        settings,
+        ParagraphToleranceWithin(1),
     )
-    assert within == NOTHING
+    assert within == VALIDATED_OUTPUT
     beyond = unit_output_problem(
-        "你好。\n\n世界。", "One.\n\nTwo.\n\nThree.\n\nFour.", settings, 1
+        "你好。\n\n世界。",
+        "One.\n\nTwo.\n\nThree.\n\nFour.",
+        settings,
+        ParagraphToleranceWithin(1),
     )
-    assert isinstance(beyond, Just)
-    assert "has 4 paragraph(s) but the source has 2 (allowed ±1)" in beyond.value
+    assert isinstance(beyond, UnvalidatedOutput)
+    assert "has 4 paragraph(s) but the source has 2 (allowed ±1)" in beyond.problem
 
 
 def test_unit_output_problem_flags_implausible_length() -> None:
     settings = build_settings()
-    problem = unit_output_problem("嗯。", "word " * 40, settings, 0)
-    assert isinstance(problem, Just)
-    assert "tokens" in problem.value
+    problem = unit_output_problem(
+        "嗯。", "word " * 40, settings, ParagraphToleranceWithin(0)
+    )
+    assert isinstance(problem, UnvalidatedOutput)
+    assert "tokens" in problem.problem
 
 
 def test_context_parts_and_build_pass_user_with_context() -> None:
     assert context_parts((), "src") == ()
-    user = build_pass_user("src", None, None, ("before", "after"))
+    user = build_pass_user("src", NoDraft(), "", ("before", "after"))
     assert user.count("reference only") == 1
     assert "before\n\nafter" in user
     assert "as exactly 1 paragraph(s)" in user
     assert user.endswith("<<<SOURCE\nsrc\nSOURCE>>>")
 
-    labeled = build_pass_user("src", None, None, ("after",), ("before",))
+    labeled = build_pass_user("src", NoDraft(), "", ("after",), ("before",))
     assert "Already-translated context" in labeled
     assert labeled.count("reference only") == 2
     assert labeled.index("Already-translated") < labeled.index("Context paragraphs")
@@ -312,14 +365,15 @@ def test_context_parts_and_build_pass_user_with_context() -> None:
     assert labeled.endswith("<<<SOURCE\nsrc\nSOURCE>>>")
 
     assert (
-        build_pass_user("src", None, None, (), ("before",)).count("reference only") == 1
+        build_pass_user("src", NoDraft(), "", (), ("before",)).count("reference only")
+        == 1
     )
-    assert build_pass_user("src", None, None, (), ()).count("reference only") == 0
+    assert build_pass_user("src", NoDraft(), "", (), ()).count("reference only") == 0
 
 
 def test_build_unit_retry_user_includes_translated_context() -> None:
     user = build_unit_retry_user(
-        "src", "src", (), "bad reply", "the reply was empty", ("earlier",)
+        "src", NoDraft(), (), "bad reply", "the reply was empty", ("earlier",)
     )
     assert "Already-translated context" in user
     assert "earlier" in user
@@ -327,7 +381,9 @@ def test_build_unit_retry_user_includes_translated_context() -> None:
 
 
 def test_build_unit_retry_user_includes_problem_and_reply() -> None:
-    user = build_unit_retry_user("src", "src", (), "bad reply", "the reply was empty")
+    user = build_unit_retry_user(
+        "src", NoDraft(), (), "bad reply", "the reply was empty"
+    )
     assert "the reply was empty" in user
     assert "rejected reply" in user
     assert "as exactly 1 paragraph(s)" in user
@@ -337,46 +393,85 @@ def test_build_unit_retry_user_includes_problem_and_reply() -> None:
 
 def test_build_unit_retry_user_uses_numeric_source_paragraph_count() -> None:
     user = build_unit_retry_user(
-        "first\n\nsecond\n\nthird", None, (), "bad reply", "problem"
+        "first\n\nsecond\n\nthird", NoDraft(), (), "bad reply", "problem"
     )
     assert "as exactly 3 paragraph(s)" in user
     assert "as exactly one paragraph" not in user
 
 
 def test_build_unit_retry_user_keeps_rejected_reply_after_the_source() -> None:
-    user = build_unit_retry_user("src", "draft", (), "bad reply", "problem")
+    user = build_unit_retry_user("src", DraftText("draft"), (), "bad reply", "problem")
     assert user.index("<<<SOURCE") < user.index("rejected reply")
 
 
 def test_script_mismatch_problem() -> None:
-    problem = script_mismatch_problem("你好。", "Hello.", "你好。", "Chinese")
-    assert isinstance(problem, Just)
-    assert "source language (Han script)" in problem.value
-    assert script_mismatch_problem("你好。", "Hello.", "World.", "Chinese") == NOTHING
-    assert script_mismatch_problem("你好。", "你好。", "你好。", "Chinese") == NOTHING
-    assert script_mismatch_problem("123", "Hi", "123", "Chinese") == NOTHING
+    problem = script_mismatch_problem(
+        "你好。", DraftText("Hello."), "你好。", parse_source_language("Chinese")
+    )
+    assert isinstance(problem, UnvalidatedOutput)
+    assert "source language (Han script)" in problem.problem
+    assert (
+        script_mismatch_problem(
+            "你好。", DraftText("Hello."), "World.", parse_source_language("Chinese")
+        )
+        == VALIDATED_OUTPUT
+    )
+    assert (
+        script_mismatch_problem(
+            "你好。", DraftText("你好。"), "你好。", parse_source_language("Chinese")
+        )
+        == VALIDATED_OUTPUT
+    )
+    assert (
+        script_mismatch_problem(
+            "123", DraftText("Hi"), "123", parse_source_language("Chinese")
+        )
+        == VALIDATED_OUTPUT
+    )
+    assert (
+        script_mismatch_problem(
+            "你好。", NoDraft(), "你好。", parse_source_language("Chinese")
+        )
+        == VALIDATED_OUTPUT
+    )
 
 
 def test_script_mismatch_problem_uses_expected_source_scripts() -> None:
     explicit = script_mismatch_problem(
-        "こんにちは。", "Hello.", "こんにちは。", "Japanese"
+        "こんにちは。",
+        DraftText("Hello."),
+        "こんにちは。",
+        parse_source_language("Japanese"),
     )
-    assert isinstance(explicit, Just)
-    assert "Hiragana script" in explicit.value
+    assert isinstance(explicit, UnvalidatedOutput)
+    assert "Hiragana script" in explicit.problem
 
-    auto = script_mismatch_problem("你好。", "Hello.", "你好。", "auto")
-    assert isinstance(auto, Just)
-    assert auto == script_mismatch_problem("你好。", "Hello.", "你好。", "mixed")
+    auto = script_mismatch_problem(
+        "你好。", DraftText("Hello."), "你好。", parse_source_language("auto")
+    )
+    assert isinstance(auto, UnvalidatedOutput)
+    assert auto == script_mismatch_problem(
+        "你好。", DraftText("Hello."), "你好。", parse_source_language("mixed")
+    )
 
-    unknown = script_mismatch_problem("你好。", "Hello.", "你好。", "Zorblaxian")
+    unknown = script_mismatch_problem(
+        "你好。", DraftText("Hello."), "你好。", parse_source_language("Zorblaxian")
+    )
     assert unknown == auto
 
-    observed = script_mismatch_problem("你好。", "こんにちは。", "你好。", "Zorblaxian")
-    assert isinstance(observed, Just)
-    assert "Han script" in observed.value
+    observed = script_mismatch_problem(
+        "你好。",
+        DraftText("こんにちは。"),
+        "你好。",
+        parse_source_language("Zorblaxian"),
+    )
+    assert isinstance(observed, UnvalidatedOutput)
+    assert "Han script" in observed.problem
 
-    same_script = script_mismatch_problem("你好。", "你好。", "你好。", "Zorblaxian")
-    assert same_script == NOTHING
+    same_script = script_mismatch_problem(
+        "你好。", DraftText("你好。"), "你好。", parse_source_language("Zorblaxian")
+    )
+    assert same_script == VALIDATED_OUTPUT
 
 
 def test_cache_key_distinguishes_context() -> None:
@@ -411,33 +506,33 @@ def test_has_letters() -> None:
 
 
 def test_letter_script_buckets_letters_by_script() -> None:
-    assert letter_script("A") == "Latn"
-    assert letter_script("а") == "Cyrl"
-    assert letter_script("α") == "Grek"
-    assert letter_script("あ") == "Hira"
-    assert letter_script("ア") == "Kana"
-    assert letter_script("ｱ") == "Kana"
-    assert letter_script("中") == "Hani"
-    assert letter_script("م") == "Arab"
-    assert letter_script("א") == "Hebr"
-    assert letter_script("ก") == "Thai"
-    assert letter_script("ह") == "Deva"
-    assert letter_script("7") == ""
-    assert letter_script("!") == ""
-    assert letter_script(chr(0x0378)) == ""
+    assert letter_script("A") == KnownScript("Latn")
+    assert letter_script("а") == KnownScript("Cyrl")
+    assert letter_script("α") == KnownScript("Grek")
+    assert letter_script("あ") == KnownScript("Hira")
+    assert letter_script("ア") == KnownScript("Kana")
+    assert letter_script("ｱ") == KnownScript("Kana")
+    assert letter_script("中") == KnownScript("Hani")
+    assert letter_script("م") == KnownScript("Arab")
+    assert letter_script("א") == KnownScript("Hebr")
+    assert letter_script("ก") == KnownScript("Thai")
+    assert letter_script("ह") == KnownScript("Deva")
+    assert letter_script("7") == UnknownScript()
+    assert letter_script("!") == UnknownScript()
+    assert letter_script(chr(0x0378)) == UnknownScript()
 
 
 def test_dominant_script_picks_the_most_frequent_script() -> None:
-    assert dominant_script("Hello, world!") == "Latn"
-    assert dominant_script("你好，世界！") == "Hani"
-    assert dominant_script("café") == "Latn"
-    assert dominant_script("12.3 ---") == ""
+    assert dominant_script("Hello, world!") == KnownScript("Latn")
+    assert dominant_script("你好，世界！") == KnownScript("Hani")
+    assert dominant_script("café") == KnownScript("Latn")
+    assert dominant_script("12.3 ---") == UnknownScript()
 
 
 def test_source_script_uses_the_dominant_paragraph_script() -> None:
-    assert source_script(("你好。", "世界。")) == "Hani"
-    assert source_script(("Hello.", "World.")) == "Latn"
-    assert source_script(("12.3", "---")) == ""
+    assert source_script(("你好。", "世界。")) == KnownScript("Hani")
+    assert source_script(("Hello.", "World.")) == KnownScript("Latn")
+    assert source_script(("12.3", "---")) == UnknownScript()
 
 
 def test_untranslated_paragraph_flags_echo_with_punctuation_drift() -> None:
@@ -552,12 +647,36 @@ def test_unit_passed_through_message_reports_the_pass_through() -> None:
 
 def test_unit_output_problem_enforces_maximum_characters() -> None:
     settings = build_settings()
-    assert unit_output_problem("你好。", "short", settings, None, 10) == NOTHING
-    assert unit_output_problem("你好。", "x" * 10, settings, None, 10) == NOTHING
-    over = unit_output_problem("你好。", "x" * 11, settings, None, 10)
-    assert isinstance(over, Just)
-    assert over.value == "paragraph 1 has 11 characters but the limit is at most 10"
+    assert (
+        unit_output_problem(
+            "你好。",
+            "short",
+            settings,
+            ParagraphToleranceDisabled(),
+            CharacterLimit(10),
+        )
+        == VALIDATED_OUTPUT
+    )
+    assert (
+        unit_output_problem(
+            "你好。",
+            "x" * 10,
+            settings,
+            ParagraphToleranceDisabled(),
+            CharacterLimit(10),
+        )
+        == VALIDATED_OUTPUT
+    )
+    over = unit_output_problem(
+        "你好。", "x" * 11, settings, ParagraphToleranceDisabled(), CharacterLimit(10)
+    )
+    assert isinstance(over, UnvalidatedOutput)
+    assert over.problem == ("paragraph 1 has 11 characters but the limit is at most 10")
     output = "short\n\n" + "y" * 21 + "\n\n" + "z" * 31
-    problem = unit_output_problem("你好。", output, settings, None, 20)
-    assert isinstance(problem, Just)
-    assert problem.value == "paragraph 2 has 21 characters but the limit is at most 20"
+    problem = unit_output_problem(
+        "你好。", output, settings, ParagraphToleranceDisabled(), CharacterLimit(20)
+    )
+    assert isinstance(problem, UnvalidatedOutput)
+    assert problem.problem == (
+        "paragraph 2 has 21 characters but the limit is at most 20"
+    )

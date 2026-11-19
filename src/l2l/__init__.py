@@ -3,5 +3,6 @@
 from __future__ import annotations
 
 from importlib.metadata import version
+from typing import Final
 
-__version__ = version("l2l")
+__version__: Final = version("l2l")

@@ -5,20 +5,20 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from functools import partial, reduce
-from typing import TYPE_CHECKING, Final, Literal, TypeIs, final, get_args
+from typing import TYPE_CHECKING, Final, Literal, Protocol, final, get_args
 
 from l2l.errors import (
     ConfigError,
     GlossaryReplyError,
     TranslationError,
+    fail_config,
 )
 from l2l.json_values import (
+    JsonArray,
     JsonValue,
     is_json_array,
     is_json_object,
     is_non_empty_string,
-    is_object_list,
-    is_string_keyed_table,
 )
 from l2l.monads import (
     Err,
@@ -32,7 +32,7 @@ from l2l.monads import (
 from l2l.text import strip_think_tag
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
 GlossaryEntryType = Literal["character", "place", "other"]
 
@@ -41,15 +41,54 @@ GLOSSARY_ENTRY_TYPES: Final[tuple[GlossaryEntryType, ...]] = get_args(GlossaryEn
 
 @final
 @dataclass(frozen=True, slots=True)
+class AllGlossaryTypes:
+    pass
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class SelectedGlossaryTypes:
+    types: tuple[GlossaryEntryType, ...]
+
+
+type GlossaryTypeSelection = AllGlossaryTypes | SelectedGlossaryTypes
+
+ALL_GLOSSARY_TYPES: Final[AllGlossaryTypes] = AllGlossaryTypes()
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class SuppliedGlossaryText:
+    text: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class MissingGlossaryText:
+    pass
+
+
+type GlossaryText = SuppliedGlossaryText | MissingGlossaryText
+
+
+@final
+@dataclass(frozen=True, slots=True)
 class GlossaryEntry:
     original: str
-    translated: str | None
-    pronouns: str | None
-    type: GlossaryEntryType
-    notes: str | None = None
+    translated: GlossaryText = MissingGlossaryText()
+    pronouns: GlossaryText = MissingGlossaryText()
+    type: GlossaryEntryType = "other"
+    notes: GlossaryText = MissingGlossaryText()
 
 
-def original_length(entry: GlossaryEntry) -> int:
+@final
+@dataclass(frozen=True, slots=True)
+class SubstitutableGlossaryEntry:
+    original: str
+    translated: str
+
+
+def original_length(entry: MatchableEntry) -> int:
     return len(entry.original)
 
 
@@ -61,13 +100,22 @@ GLOSSARY_BLOCK_HEADER: Final = (
 )
 
 
+def glossary_text_fragment(text: GlossaryText, template: str) -> str:
+    match text:
+        case SuppliedGlossaryText(text=value):
+            return template.format(value)
+
+        case MissingGlossaryText():
+            return ""
+
+
 def render_glossary_entry_line(entry: GlossaryEntry) -> str:
     return "- {}{}{}{}{}".format(
         entry.original,
-        (f' = "{entry.translated}"') if entry.translated is not None else "",
-        (f" (pronouns: {entry.pronouns})") if entry.pronouns is not None else "",
+        glossary_text_fragment(entry.translated, ' = "{}"'),
+        glossary_text_fragment(entry.pronouns, " (pronouns: {})"),
         (f" (type: {entry.type})") if entry.type != "other" else "",
-        (f" (notes: {entry.notes})") if entry.notes is not None else "",
+        glossary_text_fragment(entry.notes, " (notes: {})"),
     )
 
 
@@ -89,17 +137,17 @@ def instruction_with_glossary(
     return instruction + "\n\n" + render_glossary_block(entries)
 
 
-def longest_glossary_match_at(
-    ordered_entries: tuple[GlossaryEntry, ...], text: str, position: int
-) -> GlossaryEntry | None:
-    return next(
-        (
-            entry
-            for entry in ordered_entries
-            if text.startswith(entry.original, position)
-        ),
-        None,
-    )
+class MatchableEntry(Protocol):
+    @property
+    def original(self) -> str: ...
+
+
+def longest_glossary_match_at[T: MatchableEntry](
+    ordered_entries: tuple[T, ...], text: str, position: int
+) -> tuple[T, ...]:
+    return tuple(
+        entry for entry in ordered_entries if text.startswith(entry.original, position)
+    )[:1]
 
 
 def longest_match_glossary_entries(
@@ -120,11 +168,12 @@ def longest_match_glossary_entries(
         if position >= len(text):
             return state
 
-        entry = longest_glossary_match_at(ordered_entries, text, position)
-        if entry is None:
-            return (position + 1, matched)
+        match longest_glossary_match_at(ordered_entries, text, position):
+            case (entry,):
+                return (position + len(entry.original), matched | {entry})
 
-        return (position + len(entry.original), matched | {entry})
+            case _:
+                return (position + 1, matched)
 
     _, matched = reduce(advance, range(len(text)), (0, frozenset[GlossaryEntry]()))
     return matched
@@ -141,13 +190,24 @@ def select_glossary_entries_for_texts(
     return tuple(entry for entry in entries if entry in matched)
 
 
+def substitutable_glossary_entry(
+    entry: GlossaryEntry,
+) -> tuple[SubstitutableGlossaryEntry, ...]:
+    match entry.translated:
+        case SuppliedGlossaryText(text=translated) if translated != entry.original:
+            return (SubstitutableGlossaryEntry(entry.original, translated),)
+
+        case _:
+            return ()
+
+
 def substitutable_glossary_entries(
     entries: tuple[GlossaryEntry, ...],
-) -> tuple[GlossaryEntry, ...]:
+) -> tuple[SubstitutableGlossaryEntry, ...]:
     return tuple(
-        entry
+        substitutable
         for entry in entries
-        if entry.translated is not None and entry.translated != entry.original
+        for substitutable in substitutable_glossary_entry(entry)
     )
 
 
@@ -173,46 +233,72 @@ def substitute_glossary_terms(entries: tuple[GlossaryEntry, ...], text: str) -> 
         if position >= len(text):
             return state
 
-        entry = longest_glossary_match_at(ordered_entries, text, position)
-        match entry:
-            case None:
-                return (position + 1, (*segments, text[position]))
-
-            case _:
+        match longest_glossary_match_at(ordered_entries, text, position):
+            case (entry,):
                 return (
                     position + len(entry.original),
-                    (*segments, entry.translated or ""),
+                    (*segments, entry.translated),
                 )
+
+            case _:
+                return (position + 1, (*segments, text[position]))
 
     start: tuple[int, tuple[str, ...]] = (0, ())
     _, segments = reduce(advance, range(len(text)), start)
     return "".join(segments)
 
 
+def original_remains_untranslated(entry: GlossaryEntry, output: str) -> bool:
+    match entry.translated:
+        case SuppliedGlossaryText(text=translated):
+            return translated != entry.original and entry.original in output
+
+        case MissingGlossaryText():
+            return False
+
+
 def untranslated_glossary_entries(
     entries: tuple[GlossaryEntry, ...], output: str
 ) -> tuple[GlossaryEntry, ...]:
     return tuple(
-        entry
-        for entry in entries
-        if entry.translated is not None
-        and entry.translated != entry.original
-        and entry.original in output
+        entry for entry in entries if original_remains_untranslated(entry, output)
     )
 
 
-def text_or_none(value: object) -> str | None:
-    return value if isinstance(value, str) and value.strip() else None
+def parse_glossary_entry_type(
+    value: object,
+) -> Result[GlossaryEntryType, TranslationError]:
+    match value:
+        case "character":
+            return Ok("character")
+
+        case "place":
+            return Ok("place")
+
+        case "other":
+            return Ok("other")
+
+        case _:
+            return fail_config(
+                "{!r} must be chosen from: {}".format(
+                    value, ", ".join(GLOSSARY_ENTRY_TYPES)
+                )
+            )
 
 
-def glossary_entry_type_from_value(value: object) -> GlossaryEntryType | None:
-    return next(
-        (entry_type for entry_type in GLOSSARY_ENTRY_TYPES if entry_type == value),
-        None,
-    )
+def non_blank_text_field(key: str, value: object) -> Result[GlossaryText, str]:
+    match value:
+        case None:
+            return Ok(MissingGlossaryText())
+
+        case str() as text if text.strip():
+            return Ok(SuppliedGlossaryText(text))
+
+        case _:
+            return Err(key)
 
 
-def glossary_entry_from_json(index: int, item: object) -> Result[GlossaryEntry, str]:
+def glossary_entry_from_json(index: int, item: JsonValue) -> Result[GlossaryEntry, str]:
     if not is_json_object(item):
         return Err(f"glossary entry {index} must be an object")
 
@@ -222,35 +308,42 @@ def glossary_entry_from_json(index: int, item: object) -> Result[GlossaryEntry, 
 
     original = original_value
 
-    invalid_keys = tuple(
-        key
-        for key in ("translated", "pronouns", "notes")
-        if key in item and item[key] is not None and not isinstance(item[key], str)
+    text_fields = (
+        non_blank_text_field("translated", item.get("translated")),
+        non_blank_text_field("pronouns", item.get("pronouns")),
+        non_blank_text_field("notes", item.get("notes")),
     )
-    if invalid_keys:
-        return Err(
-            f'glossary entry {index} ("{original}") has invalid value(s) for: '
-            f"{', '.join(invalid_keys)}; translated, pronouns, and notes must be "
-            "a string or null"
-        )
+    match text_fields:
+        case (Ok(translated), Ok(pronouns), Ok(notes)):
+            type_value = item.get("type", "other")
+            match parse_glossary_entry_type(type_value):
+                case Ok(entry_type):
+                    return Ok(
+                        GlossaryEntry(
+                            original=original,
+                            translated=translated,
+                            pronouns=pronouns,
+                            type=entry_type,
+                            notes=notes,
+                        )
+                    )
 
-    type_value = item.get("type", "other")
-    entry_type = glossary_entry_type_from_value(type_value)
-    if entry_type is None:
-        return Err(
-            f'glossary entry {index} ("{original}") has invalid type {type_value!r}; '
-            f"allowed types are {', '.join(GLOSSARY_ENTRY_TYPES)}"
-        )
+                case Err(_):
+                    return Err(
+                        f'glossary entry {index} ("{original}") has invalid type '
+                        f"{type_value!r}; allowed types are "
+                        f"{', '.join(GLOSSARY_ENTRY_TYPES)}"
+                    )
 
-    return Ok(
-        GlossaryEntry(
-            original=original,
-            translated=text_or_none(item.get("translated")),
-            pronouns=text_or_none(item.get("pronouns")),
-            type=entry_type,
-            notes=text_or_none(item.get("notes")),
-        )
-    )
+        case _:
+            invalid_keys = tuple(
+                field.error for field in text_fields if isinstance(field, Err)
+            )
+            return Err(
+                f'glossary entry {index} ("{original}") has invalid value(s) for: '
+                f"{', '.join(invalid_keys)}; translated, pronouns, and notes must "
+                "be null or a non-blank string"
+            )
 
 
 def drop_later_duplicate_entries(
@@ -263,23 +356,30 @@ def drop_later_duplicate_entries(
     )
 
 
-def parse_entries_document(
-    document: object,
-    parse_entry: Callable[[int, object], Result[GlossaryEntry, str]],
+def entries_from_array(
+    entries: JsonArray,
+    parse_entry: Callable[[int, JsonValue], Result[GlossaryEntry, str]],
 ) -> Result[tuple[GlossaryEntry, ...], str]:
-    if not is_json_array(document):
-        return Err("glossary must be a JSON array of entries")
-
     return result_map(
         result_sequence(
-            parse_entry(index, item) for index, item in enumerate(document, 1)
+            parse_entry(index, item) for index, item in enumerate(entries, 1)
         ),
         drop_later_duplicate_entries,
     )
 
 
+def parse_entries_document(
+    document: JsonValue,
+    parse_entry: Callable[[int, JsonValue], Result[GlossaryEntry, str]],
+) -> Result[tuple[GlossaryEntry, ...], str]:
+    if not is_json_array(document):
+        return Err("glossary must be a JSON array of entries")
+
+    return entries_from_array(document, parse_entry)
+
+
 def parse_glossary_document(
-    path: str, document: object
+    path: str, document: JsonValue
 ) -> Result[tuple[GlossaryEntry, ...], TranslationError]:
     def config_error(problem: str) -> ConfigError:
         return ConfigError(f"{path}: {problem}")
@@ -290,25 +390,21 @@ def parse_glossary_document(
     )
 
 
-def reply_entries_document(document: object) -> Result[list[object], str]:
-    if is_object_list(document):
+REPLY_SHAPE_ERROR: Final = 'model reply must be {"entries": [...]} or a bare JSON array'
+
+
+def reply_entries_document(document: JsonValue) -> Result[JsonArray, str]:
+    if is_json_array(document):
         return Ok(document)
 
-    if not is_entries_table(document):
-        return Err('model reply must be {"entries": [...]} or a bare JSON array')
+    if not is_json_object(document):
+        return Err(REPLY_SHAPE_ERROR)
 
-    entries_value = document["entries"]
-    if not is_object_list(entries_value):
-        return Err('model reply must be {"entries": [...]} or a bare JSON array')
+    entries_value = document.get("entries")
+    if not is_json_array(entries_value):
+        return Err(REPLY_SHAPE_ERROR)
 
     return Ok(entries_value)
-
-
-def is_entries_table(value: object) -> TypeIs[Mapping[str, object]]:
-    if not is_string_keyed_table(value):
-        return False
-
-    return "entries" in value
 
 
 def parse_model_glossary_reply(
@@ -331,23 +427,35 @@ def parse_model_glossary_reply(
     return result_map_error(
         result_bind(
             reply_entries_document(decoded.value),
-            partial(parse_entries_document, parse_entry=glossary_entry_from_json),
+            partial(entries_from_array, parse_entry=glossary_entry_from_json),
         ),
         reply_error,
     )
 
 
+def includes_glossary_entry_type(
+    entry_type: GlossaryEntryType,
+    include_types: GlossaryTypeSelection,
+) -> bool:
+    match include_types:
+        case AllGlossaryTypes():
+            return True
+
+        case SelectedGlossaryTypes(types):
+            return entry_type in types
+
+
 def integrate_glossary_reply(
     existing: tuple[GlossaryEntry, ...],
     reply_entries: tuple[GlossaryEntry, ...],
-    include_types: tuple[str, ...] = (),
+    include_types: GlossaryTypeSelection = ALL_GLOSSARY_TYPES,
 ) -> tuple[GlossaryEntry, ...]:
     known_originals = {entry.original for entry in existing}
     return existing + tuple(
         entry
         for entry in reply_entries
         if entry.original not in known_originals
-        and (not include_types or entry.type in include_types)
+        and includes_glossary_entry_type(entry.type, include_types)
     )
 
 
@@ -387,9 +495,9 @@ def decode_json_document(content: str) -> Result[JsonValue, json.JSONDecodeError
 
 def glossary_response_format(
     no_structured_output: bool = False,
-) -> dict[str, JsonValue] | None:
+) -> dict[str, JsonValue]:
     if no_structured_output:
-        return None
+        return {}
 
     return {
         "type": "json_schema",
@@ -431,15 +539,24 @@ def glossary_response_format(
     }
 
 
+def json_value_for_glossary_text(text: GlossaryText) -> JsonValue:
+    match text:
+        case SuppliedGlossaryText(text=value):
+            return value
+
+        case MissingGlossaryText():
+            return None
+
+
 def entries_to_json_text(entries: tuple[GlossaryEntry, ...]) -> str:
     return (
         json.dumps(
             [
                 {
                     "original": entry.original,
-                    "translated": entry.translated,
-                    "pronouns": entry.pronouns,
-                    "notes": entry.notes,
+                    "translated": json_value_for_glossary_text(entry.translated),
+                    "pronouns": json_value_for_glossary_text(entry.pronouns),
+                    "notes": json_value_for_glossary_text(entry.notes),
                     "type": entry.type,
                 }
                 for entry in entries

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import reduce
-from typing import TYPE_CHECKING, Final, Protocol, final
+from typing import TYPE_CHECKING, Protocol, final
 lazy from types import TracebackType
 
 if TYPE_CHECKING:
@@ -94,83 +94,36 @@ def result_sequence[T, E](results: Iterable[Result[T, E]]) -> Result[tuple[T, ..
 
 @final
 @dataclass(frozen=True, slots=True)
-class Just[T]:
-    value: T
-
-
-@final
-@dataclass(frozen=True, slots=True)
-class Nothing:
-    pass
-
-
-type Maybe[T] = Just[T] | Nothing
-
-
-@final
-@dataclass(frozen=True, slots=True)
 class Cons[T]:
     head: T
-    tail: Cons[T] | None = None
+    tail: ConsList[T] = ()
 
 
-def cons[T](head: T, tail: Cons[T] | None = None) -> Cons[T]:
-    return Cons(head, tail)
+type ConsList[T] = tuple[Cons[T], ...]
 
 
-def cons_onto[T](accumulated: Cons[T] | None, head: T) -> Cons[T]:
-    return Cons(head, accumulated)
+def cons[T](head: T, tail: ConsList[T] = ()) -> ConsList[T]:
+    return (Cons(head, tail),)
 
 
-def cons_all[T](heads: Iterable[T], tail: Cons[T] | None = None) -> Cons[T] | None:
+def cons_onto[T](accumulated: ConsList[T], head: T) -> ConsList[T]:
+    return (Cons(head, accumulated),)
+
+
+def cons_all[T](heads: Iterable[T], tail: ConsList[T] = ()) -> ConsList[T]:
     return reduce(cons_onto, heads, tail)
 
 
-def cons_cells[T](items: Cons[T] | None) -> Iterable[T]:
-    while items is not None:
-        yield items.head
-        items = items.tail
+def cons_cells[T](items: ConsList[T]) -> Iterable[T]:
+    pending = list(reversed(items))
+    while pending:
+        cell = pending.pop()
+        yield cell.head
+        pending.extend(reversed(cell.tail))
 
 
-def cons_to_tuple[T](items: Cons[T] | None) -> tuple[T, ...]:
+def cons_to_tuple[T](items: ConsList[T]) -> tuple[T, ...]:
     return tuple(reversed(tuple(cons_cells(items))))
-
-
-NOTHING: Final[Nothing] = Nothing()
-
-
-def maybe_map[T, R](maybe: Maybe[T], transform: Callable[[T], R]) -> Maybe[R]:
-    return Just(transform(maybe.value)) if isinstance(maybe, Just) else maybe
-
-
-def maybe_bind[T, R](maybe: Maybe[T], transform: Callable[[T], Maybe[R]]) -> Maybe[R]:
-    return transform(maybe.value) if isinstance(maybe, Just) else maybe
-
-
-def maybe_either[T, R](
-    maybe: Maybe[T], on_just: Callable[[T], R], on_nothing: Callable[[], R]
-) -> R:
-    return on_just(maybe.value) if isinstance(maybe, Just) else on_nothing()
-
-
-def maybe_or_else[T](maybe: Maybe[T], fallback: Callable[[], T]) -> T:
-    return maybe.value if isinstance(maybe, Just) else fallback()
-
-
-def maybe_from_optional[T](value: T | None) -> Maybe[T]:
-    return Just(value) if value is not None else NOTHING
-
-
-def maybe_to_optional[T](maybe: Maybe[T]) -> T | None:
-    return maybe.value if isinstance(maybe, Just) else None
-
-
-def maybe_to_result[T, E](maybe: Maybe[T], if_nothing: Callable[[], E]) -> Result[T, E]:
-    return Ok(maybe.value) if isinstance(maybe, Just) else Err(if_nothing())
-
-
-def maybe_or[T](first: Maybe[T], second: Maybe[T]) -> Maybe[T]:
-    return first if isinstance(first, Just) else second
 
 
 @final
@@ -372,12 +325,16 @@ def io_result_bind[T, E, R](
 
 
 @final
-@dataclass
 class Reference[T]:
-    value: T
-    lock: threading.Lock = field(
-        default_factory=threading.Lock, repr=False, compare=False
-    )
+    # the one sanctioned mutable cell: all runtime mutation is routed through
+    # Reference inside explicit IO effects, so every other value can stay
+    # immutable; a plain class (not a dataclass) keeps cell identity distinct
+    # from structural equality
+    __slots__ = ("lock", "value")
+
+    def __init__(self, value: T) -> None:
+        self.value = value
+        self.lock = threading.Lock()
 
 
 def new_reference[T](value: T) -> IO[Reference[T]]:

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass
-from typing import Final, Literal, final
+from typing import ClassVar, Final, Literal, final
 
+from l2l.monads import Err, Ok, Result
 from l2l.text import split_paragraphs
 
 type FilterKind = Literal["duplicate_paragraphs", "pattern", "short_paragraphs"]
@@ -17,26 +19,81 @@ FILTER_KINDS: Final[tuple[FilterKind, ...]] = (
 )
 
 
-def parse_filter_kind(value: object) -> FilterKind | None:
-    if isinstance(value, str) and value in FILTER_KINDS:
-        return value
+@final
+@dataclass(frozen=True, slots=True)
+class UnrecognizedFilterKind:
+    value: object
 
-    return None
+
+type FilterKindProblem = UnrecognizedFilterKind
+
+
+def parse_filter_kind(value: object) -> Result[FilterKind, FilterKindProblem]:
+    if isinstance(value, str) and value in FILTER_KINDS:
+        return Ok(value)
+
+    return Err(UnrecognizedFilterKind(value))
 
 
 @final
 @dataclass(frozen=True, slots=True)
-class FilterSpec:
-    kind: FilterKind
-    pattern: re.Pattern[str] | None = None
-    minimum_characters: int = 0
+class DuplicateParagraphsFilter:
+    kind: ClassVar[FilterKind] = "duplicate_paragraphs"
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class PatternFilter:
+    pattern: re.Pattern[str]
+    kind: ClassVar[FilterKind] = "pattern"
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class ShortParagraphsFilter:
+    minimum_characters: int
+    kind: ClassVar[FilterKind] = "short_paragraphs"
+
+
+type FilterSpec = DuplicateParagraphsFilter | PatternFilter | ShortParagraphsFilter
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class NoFilterScript:
+    pass
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class FilterScript:
+    command: tuple[str, ...]
+
+
+type FilterScriptSetting = NoFilterScript | FilterScript
 
 
 @final
 @dataclass(frozen=True, slots=True)
 class FilterSettings:
-    script: tuple[str, ...] | None = None
+    script: FilterScriptSetting = NoFilterScript()
     filters: tuple[FilterSpec, ...] = ()
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class FilterScriptNotRun:
+    text: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class FilterScriptRan:
+    input_text: str
+    output_text: str
+
+
+type FilterScriptOutcome = FilterScriptNotRun | FilterScriptRan
 
 
 @final
@@ -53,6 +110,21 @@ class FilterOutcome:
     text: str
     paragraph_count: int
     removals: tuple[FilterRemoval, ...]
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class KeptFilterOutcome:
+    outcome: FilterOutcome
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class EmptiedFilterOutcome:
+    outcome: FilterOutcome
+
+
+type FilterVerdict = KeptFilterOutcome | EmptiedFilterOutcome
 
 
 WHITESPACE_PATTERN: Final = re.compile(r"\s+")
@@ -90,45 +162,40 @@ def short_paragraph_removals(
 
 
 def spec_removals(spec: FilterSpec, paragraphs: tuple[str, ...]) -> tuple[int, ...]:
-    match spec.kind:
-        case "duplicate_paragraphs":
+    match spec:
+        case DuplicateParagraphsFilter():
             return duplicate_paragraph_removals(paragraphs)
 
-        case "pattern":
-            match spec.pattern:
-                case None:
-                    return ()
+        case PatternFilter(pattern):
+            return pattern_paragraph_removals(paragraphs, pattern)
 
-                case compiled:
-                    return pattern_paragraph_removals(paragraphs, compiled)
-
-        case "short_paragraphs":
-            return short_paragraph_removals(paragraphs, spec.minimum_characters)
+        case ShortParagraphsFilter(minimum_characters):
+            return short_paragraph_removals(paragraphs, minimum_characters)
 
 
-def filter_paragraphs(text: str, specs: tuple[FilterSpec, ...]) -> FilterOutcome:
+def filter_paragraphs(text: str, specs: tuple[FilterSpec, ...]) -> FilterVerdict:
     paragraphs, _separators = split_paragraphs(text)
-    removed: dict[int, FilterKind] = {}
-    removals: list[FilterRemoval] = []
+    found: dict[int, FilterRemoval] = {}
     for spec in specs:
         for index in spec_removals(spec, paragraphs):
-            if index in removed:
-                continue
-
-            removed[index] = spec.kind
-            removals.append(FilterRemoval(index, spec.kind, paragraphs[index]))
+            if index not in found:
+                found[index] = FilterRemoval(index, spec.kind, paragraphs[index])
 
     kept = tuple(
-        paragraph for index, paragraph in enumerate(paragraphs) if index not in removed
+        paragraph for index, paragraph in enumerate(paragraphs) if index not in found
     )
-    return FilterOutcome("\n\n".join(kept), len(paragraphs), tuple(removals))
+    outcome = FilterOutcome("\n\n".join(kept), len(paragraphs), tuple(found.values()))
+    # Whitespace-only kept paragraphs still strip to empty, so the verdict is
+    # decided on the joined text rather than on `kept` alone.
+    return (
+        KeptFilterOutcome(outcome)
+        if outcome.text.strip()
+        else EmptiedFilterOutcome(outcome)
+    )
 
 
 def removal_counts(
     removals: tuple[FilterRemoval, ...],
 ) -> tuple[tuple[FilterKind, int], ...]:
-    counts: dict[FilterKind, int] = {}
-    for removal in removals:
-        counts[removal.kind] = counts.get(removal.kind, 0) + 1
-
+    counts: Counter[FilterKind] = Counter(removal.kind for removal in removals)
     return tuple(counts.items())

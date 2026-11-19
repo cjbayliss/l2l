@@ -5,28 +5,50 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from itertools import accumulate, takewhile
-from typing import Final, final
+from typing import Final, assert_never, final
 lazy from collections.abc import Callable, Mapping
 
 from l2l.errors import TranslationError, fail_budget, fail_pass
 from l2l.glossary import (
     GlossaryEntry,
+    MissingGlossaryText,
+    SuppliedGlossaryText,
     render_glossary_block,
     untranslated_glossary_entries,
 )
-from l2l.languages import expected_source_scripts, scripts_description
-from l2l.monads import IO, NOTHING, Err, Just, Maybe, Ok, Result
+from l2l.languages import (
+    SourceLanguage,
+    scripts_description,
+    source_language_scripts,
+)
+from l2l.monads import IO, Err, Ok, Result, result_sequence
+from l2l.prompts import (
+    DEFAULT_MAXIMUM_CHARACTERS,
+    CharacterLimit,
+    MaximumCharacters,
+    ParagraphTolerance,
+    ParagraphToleranceDisabled,
+    ParagraphToleranceWithin,
+    UnlimitedCharacters,
+)
 from l2l.settings import (
+    ParagraphGrouping,
+    ParagraphsPerCall,
     PassDefinition,
     PassMode,
     Settings,
-    effective_target_language,
+    TokenBudgetGrouping,
     pass_salt,
     resolve_call_settings,
     retranslation_salt,
 )
 from l2l.text import (
+    VALIDATED_OUTPUT,
     AsciiDrop,
+    KnownScript,
+    OutputVerdict,
+    UnknownScript,
+    UnvalidatedOutput,
     cache_key,
     character_scripts,
     count_paragraphs,
@@ -35,6 +57,7 @@ from l2l.text import (
     make_chunks,
     non_ascii_sample,
     paragraph_groups,
+    paragraph_is_translatable,
     regroup_by_plan,
     separator_at,
     split_paragraphs,
@@ -47,64 +70,113 @@ def verbose_log(run_context: Context, message: str) -> IO[None]:
     return run_context.console.log_verbose(message)
 
 
+@final
+@dataclass(frozen=True, slots=True)
+class WithinTolerance:
+    pass
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class OutsideTolerance:
+    count: int
+
+
+type ParagraphToleranceVerdict = WithinTolerance | OutsideTolerance
+
+
+def paragraph_count_verdict(
+    count: int, source_count: int, tolerance: int
+) -> ParagraphToleranceVerdict:
+    if abs(count - source_count) <= tolerance:
+        return WithinTolerance()
+
+    return OutsideTolerance(count=count)
+
+
 def unit_output_problem(
     source_text: str,
     output: str,
     settings: Settings,
-    tolerance: int | None,
-    maximum_characters: int | None = None,
-) -> Maybe[str]:
+    tolerance: ParagraphTolerance,
+    maximum_characters: MaximumCharacters = DEFAULT_MAXIMUM_CHARACTERS,
+) -> OutputVerdict:
     if not output.strip():
-        return Just("the reply was empty")
+        return UnvalidatedOutput("the reply was empty")
 
-    if maximum_characters is not None:
-        for index, paragraph in enumerate(split_paragraphs(output)[0], start=1):
-            if len(paragraph) > maximum_characters:
-                return Just(
-                    f"paragraph {index} has {len(paragraph)} characters but the "
-                    f"limit is at most {maximum_characters}"
-                )
+    match maximum_characters:
+        case CharacterLimit(limit):
+            for index, paragraph in enumerate(split_paragraphs(output)[0], start=1):
+                if len(paragraph) > limit:
+                    return UnvalidatedOutput(
+                        f"paragraph {index} has {len(paragraph)} characters but the "
+                        f"limit is at most {limit}"
+                    )
 
-    if tolerance is not None:
-        expected = count_paragraphs(source_text)
-        found = count_paragraphs(output)
-        if abs(found - expected) > tolerance:
-            allowed = "" if tolerance <= 0 else f" (allowed ±{tolerance})"
-            return Just(
-                f"the reply has {found} paragraph(s) but the source has {expected}"
-                f"{allowed}"
-            )
+        case UnlimitedCharacters():
+            pass
+
+    match tolerance:
+        case ParagraphToleranceWithin(tolerance_count):
+            source_count = count_paragraphs(source_text)
+            match paragraph_count_verdict(
+                count_paragraphs(output), source_count, tolerance_count
+            ):
+                case OutsideTolerance(count=count):
+                    allowed = (
+                        "" if tolerance_count <= 0 else f" (allowed ±{tolerance_count})"
+                    )
+                    return UnvalidatedOutput(
+                        f"the reply has {count} paragraph(s) but the source has "
+                        f"{source_count}{allowed}"
+                    )
+
+                case WithinTolerance():
+                    pass
+
+        case ParagraphToleranceDisabled():
+            pass
 
     source_estimate = estimate_tokens(source_text)
     output_estimate = estimate_tokens(output)
     if not re.search(r"\w", source_text):
-        return NOTHING
+        return VALIDATED_OUTPUT
 
     if output_estimate > settings.unit_output_max_ratio * max(source_estimate, 1):
-        return Just(
+        return UnvalidatedOutput(
             f"the reply is ~{output_estimate} tokens against a source of "
             f"~{source_estimate} tokens (limit {settings.unit_output_max_ratio:.0f}x)"
         )
 
-    return NOTHING
+    return VALIDATED_OUTPUT
 
 
 UNTRANSLATED_GLOSSARY_TERM_SAMPLE_COUNT: Final = 3
 
 
+def untranslated_glossary_term_description(entry: GlossaryEntry) -> tuple[str, ...]:
+    match entry.translated:
+        case SuppliedGlossaryText(text=translated):
+            return (f'"{entry.original}" (use "{translated}")',)
+
+        case MissingGlossaryText():
+            return ()
+
+
 def glossary_term_problem(
     output: str, entries: tuple[GlossaryEntry, ...]
-) -> Maybe[str]:
+) -> OutputVerdict:
     untranslated = untranslated_glossary_entries(entries, output)
     if not untranslated:
-        return NOTHING
+        return VALIDATED_OUTPUT
 
-    return Just(
+    return UnvalidatedOutput(
         "the reply contains untranslated glossary term(s) {}; use their "
         "mandated renderings".format(
             ", ".join(
-                f'"{entry.original}" (use "{entry.translated}")'
+                description
                 for entry in untranslated[:UNTRANSLATED_GLOSSARY_TERM_SAMPLE_COUNT]
+                for description in untranslated_glossary_term_description(entry)
             )
         )
     )
@@ -112,49 +184,71 @@ def glossary_term_problem(
 
 def script_mismatch_problem(
     source_text: str,
-    work_text: str,
+    draft: Draft,
     output: str,
-    source_language: str,
-) -> Maybe[str]:
-    observed_source_script = dominant_script(source_text)
-    candidate_scripts = expected_source_scripts(source_language) or (
-        (observed_source_script,) if observed_source_script else ()
-    )
-    if not candidate_scripts:
-        return NOTHING
+    source_language: SourceLanguage,
+) -> OutputVerdict:
+    match draft:
+        case NoDraft():
+            return VALIDATED_OUTPUT
 
-    if dominant_script(work_text) in candidate_scripts:
-        return NOTHING
+        case DraftText(text=work_text):
+            expected_scripts = source_language_scripts(source_language)
+            observed_source_script = dominant_script(source_text)
+            candidate_scripts: tuple[str, ...]
+            match observed_source_script:
+                case KnownScript(code=observed_code):
+                    candidate_scripts = expected_scripts or (observed_code,)
 
-    output_script = dominant_script(output)
-    if output_script not in candidate_scripts:
-        return NOTHING
+                case UnknownScript():
+                    candidate_scripts = expected_scripts
 
-    return Just(
-        f"the reply is in the source language "
-        f"({scripts_description((output_script,))} script) instead of "
-        "the draft's language"
-    )
+                case _:
+                    assert_never(observed_source_script)
+
+            if not candidate_scripts:
+                return VALIDATED_OUTPUT
+
+            match dominant_script(work_text):
+                case KnownScript(code=work_code) if work_code in candidate_scripts:
+                    return VALIDATED_OUTPUT
+
+                case KnownScript() | UnknownScript():
+                    pass
+
+            match dominant_script(output):
+                case UnknownScript():
+                    return VALIDATED_OUTPUT
+
+                case KnownScript(code=output_code):
+                    if output_code not in candidate_scripts:
+                        return VALIDATED_OUTPUT
+
+                    return UnvalidatedOutput(
+                        "the reply is in the source language "
+                        f"({scripts_description((output_code,))} script) instead of "
+                        "the draft's language"
+                    )
 
 
 def target_script_problem(
     output: str,
     target_language: str,
     target_scripts: tuple[str, ...],
-) -> Maybe[str]:
+) -> OutputVerdict:
     if not target_scripts:
-        return NOTHING
+        return VALIDATED_OUTPUT
 
     scripts = tuple(
         script for character in output for script in character_scripts(character)
     )
     if not scripts:
-        return NOTHING
+        return VALIDATED_OUTPUT
 
     if any(script in target_scripts for script in scripts):
-        return NOTHING
+        return VALIDATED_OUTPUT
 
-    return Just(
+    return UnvalidatedOutput(
         f"the reply is not in the target language ({target_language}: "
         f"{scripts_description(target_scripts)} script)"
     )
@@ -186,25 +280,59 @@ def context_parts(context: tuple[str, ...], source_text: str) -> tuple[str, ...]
     )
 
 
+@final
+@dataclass(frozen=True, slots=True)
+class DraftText:
+    text: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class NoDraft:
+    pass
+
+
+type Draft = DraftText | NoDraft
+
+
 def build_pass_user(
     source_chunk: str,
-    work_chunk: str | None,
-    analysis: str | None,
+    draft: Draft,
+    analysis: str,
     context: tuple[str, ...] = (),
     translated_context: tuple[str, ...] = (),
 ) -> str:
-    has_draft = work_chunk is not None and work_chunk != source_chunk
     tagged_source = f"<<<SOURCE\n{source_chunk}\nSOURCE>>>"
-    source_block = f"Source text:\n{tagged_source}" if has_draft else tagged_source
-    draft_block = (f"Current draft:\n{work_chunk}") if has_draft else ""
+    source_parts: tuple[str, ...]
+    match draft:
+        case DraftText(text=text):
+            source_parts = (
+                f"Source text:\n{tagged_source}",
+                f"Current draft:\n{text}",
+            )
+
+        case NoDraft():
+            source_parts = (tagged_source,)
+
+        case _:
+            assert_never(draft)
+
     parts = (
-        analysis.strip() if analysis else "",
+        analysis.strip(),
         *translated_context_parts(translated_context),
         *context_parts(context, source_chunk),
-        source_block,
-        draft_block,
+        *source_parts,
     )
     return "\n\n".join(part for part in parts if part)
+
+
+def paragraph_grouping_note(paragraph_grouping: ParagraphGrouping) -> str:
+    match paragraph_grouping:
+        case ParagraphsPerCall(count):
+            return f", up to {count} paragraph(s) per call"
+
+        case TokenBudgetGrouping():
+            return ""
 
 
 def plan_information_message(
@@ -212,33 +340,46 @@ def plan_information_message(
     work_paragraphs: tuple[str, ...],
     work_groups: tuple[tuple[str, ...], ...],
 ) -> str:
-    per_call_note = (
-        f", up to {pass_definition.paragraphs_per_call} paragraph(s) per call"
-        if pass_definition.paragraphs_per_call >= 1
-        else ""
-    )
+    per_call_note = paragraph_grouping_note(pass_definition.paragraph_grouping)
     return (
         f"l2l: [{pass_definition.name}] {len(work_paragraphs)} paragraph(s) "
         f"in {len(work_groups)} call(s){per_call_note}"
     )
 
 
+@final
+@dataclass(frozen=True, slots=True)
+class AlignedWorkGroups:
+    groups: tuple[tuple[str, ...], ...]
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class RegroupedWorkGroups:
+    groups: tuple[tuple[str, ...], ...]
+    warning: str
+
+
+type WorkGroupResolution = AlignedWorkGroups | RegroupedWorkGroups
+
+
 def resolve_work_groups(
-    paragraphs_per_call: int,
+    paragraph_grouping: ParagraphGrouping,
     work_paragraphs: tuple[str, ...],
     plan: tuple[tuple[str, ...], ...],
     pass_name: str,
     budget: int,
-) -> tuple[tuple[tuple[str, ...], ...], Maybe[str]]:
-    grouped = regroup_by_plan(work_paragraphs, plan)
-    if isinstance(grouped, Just):
-        return grouped.value, NOTHING
+) -> WorkGroupResolution:
+    match regroup_by_plan(work_paragraphs, plan):
+        case Ok(groups):
+            return AlignedWorkGroups(groups)
 
-    warning: Maybe[str] = Just(
-        f"l2l: [{pass_name}] paragraph count changed by a previous pass; "
-        "grouping working text independently"
-    )
-    return paragraph_groups(work_paragraphs, paragraphs_per_call, budget), warning
+        case Err(_):
+            return RegroupedWorkGroups(
+                paragraph_groups(work_paragraphs, paragraph_grouping, budget),
+                f"l2l: [{pass_name}] paragraph count changed by a previous pass; "
+                "grouping working text independently",
+            )
 
 
 type ChunkPlan = tuple[tuple[str, ...], ...]
@@ -377,18 +518,18 @@ def oversized_paragraph_sizes(
     return tuple((index, size) for index, size in sizes if size > source_budget)
 
 
-def plan_violation(
+def checked_pass_plan(
     run_context: Context,
     pass_definition: PassDefinition,
     earlier_pass_modes: PassModeSet,
     source_paragraphs: tuple[str, ...],
-) -> TranslationError | None:
+) -> Result[PassPlan, TranslationError]:
+    plan = plan_pass_chunks(
+        run_context, pass_definition, earlier_pass_modes, source_paragraphs
+    )
     match pass_definition.mode:
-        case "analysis":
-            return None
-
-        case "update_glossary":
-            return None
+        case "analysis" | "update_glossary":
+            return Ok(plan)
 
         case "translate" | "review":
             allowance = prompt_allowance(
@@ -399,16 +540,18 @@ def plan_violation(
             )
             oversized = oversized_paragraph_sizes(source_paragraphs, source_budget)
             if not oversized:
-                return None
+                return Ok(plan)
 
             _, source_tokens = oversized[0]
-            return fail_pass(
-                pass_definition.name,
-                fail_budget(
-                    allowance.request_tokens(source_tokens),
-                    run_context.config.maximum_tokens,
-                ).error,
-            ).error
+            return Err(
+                fail_pass(
+                    pass_definition.name,
+                    fail_budget(
+                        allowance.request_tokens(source_tokens),
+                        run_context.config.maximum_tokens,
+                    ).error,
+                ).error
+            )
 
 
 def pass_chunk_plans(
@@ -417,32 +560,9 @@ def pass_chunk_plans(
     source_paragraphs: tuple[str, ...],
 ) -> Result[tuple[PassPlan, ...], TranslationError]:
     earlier_pass_modes = preceding_modes(pass_definitions)
-
-    def indexed_violation(
-        indexed: tuple[int, PassDefinition],
-    ) -> TranslationError | None:
-        index, pass_definition = indexed
-        return plan_violation(
-            run_context,
-            pass_definition,
-            earlier_pass_modes[index],
-            source_paragraphs,
-        )
-
-    first_violation = next(
-        (
-            violation
-            for violation in map(indexed_violation, enumerate(pass_definitions))
-            if violation is not None
-        ),
-        None,
-    )
-    if first_violation is not None:
-        return Err(first_violation)
-
-    return Ok(
+    return result_sequence(
         tuple(
-            plan_pass_chunks(
+            checked_pass_plan(
                 run_context,
                 pass_definition,
                 earlier_pass_modes[index],
@@ -480,18 +600,25 @@ def build_ascii_retry_user(
 
 def build_unit_retry_user(
     source_chunk: str,
-    work_chunk: str | None,
+    draft: Draft,
     context: tuple[str, ...],
     bad_output: str,
     problem: str,
     translated_context: tuple[str, ...] = (),
 ) -> str:
-    has_draft = work_chunk is not None and work_chunk != source_chunk
-    draft_part = (
-        f"Current draft (correct this where the problem requires it):\n{work_chunk}"
-        if has_draft
-        else ""
-    )
+    draft_parts: tuple[str, ...]
+    match draft:
+        case DraftText(text=text):
+            draft_parts = (
+                f"Current draft (correct this where the problem requires it):\n{text}",
+            )
+
+        case NoDraft():
+            draft_parts = ()
+
+        case _:
+            assert_never(draft)
+
     return "\n\n".join(
         (
             f"Your previous reply below does not satisfy the output rules: {problem}.",
@@ -502,7 +629,7 @@ def build_unit_retry_user(
             "do not translate the context paragraphs and do not repeat the "
             "rejected reply.",
             f"<<<SOURCE\n{source_chunk}\nSOURCE>>>",
-            draft_part,
+            *draft_parts,
             f"Your previous rejected reply (do not copy it):\n<<<\n{bad_output}\n>>>",
             "Translate the source text again, fixing the problem; output only "
             "the translation of the source text.",
@@ -519,15 +646,47 @@ def ascii_drop_warning(drop: AsciiDrop) -> str:
 
 
 @final
+@dataclass(frozen=True, slots=True)
+class MissingSource:
+    passthrough: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class PassthroughParagraph:
+    passthrough: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class TranslatableChunk:
+    text: str
+
+
+type UnitSource = MissingSource | PassthroughParagraph | TranslatableChunk
+
+
+def unit_source(source_chunk: str, work_chunk: str) -> UnitSource:
+    if not source_chunk:
+        return MissingSource(passthrough=work_chunk)
+
+    if not paragraph_is_translatable(source_chunk):
+        return PassthroughParagraph(passthrough=source_chunk)
+
+    return TranslatableChunk(text=source_chunk)
+
+
+@final
 @dataclass(frozen=True, kw_only=True, slots=True)
 class UnitCall:
     index: int
     total: int
     source_chunk: str
-    work_chunk: str
+    source: UnitSource
+    draft: Draft
     context: tuple[str, ...]
     translated_context: tuple[str, ...]
-    analysis: str | None
+    analysis: str
     key: str
     trailing_separator: str
     model: str
@@ -545,14 +704,20 @@ def build_unit_call(
     source_chunk: str,
     work_chunk: str,
     context: tuple[str, ...],
-    analysis: str | None,
+    analysis: str,
     translated_context: tuple[str, ...] = (),
 ) -> UnitCall:
+    draft = (
+        NoDraft()
+        if not work_chunk or work_chunk == source_chunk
+        else DraftText(work_chunk)
+    )
     return UnitCall(
         index=index,
         total=total,
         source_chunk=source_chunk,
-        work_chunk=work_chunk,
+        source=unit_source(source_chunk, work_chunk),
+        draft=draft,
         context=context,
         translated_context=translated_context,
         analysis=analysis,
@@ -564,7 +729,7 @@ def build_unit_call(
             overrides=parameters,
             context="\n\n".join(context),
             translated_context="\n\n".join(translated_context),
-            analysis=analysis or "",
+            analysis=analysis,
         ),
         trailing_separator=separator_at(separators, separator_index),
         model=model,
@@ -578,7 +743,7 @@ def plan_unit_calls(
     plan: tuple[tuple[str, ...], ...],
     work_groups: tuple[tuple[str, ...], ...],
     trailing_separators: tuple[str, ...],
-    analysis: str | None,
+    analysis: str,
     retry_attempt: int = 0,
     glossary: tuple[GlossaryEntry, ...] = (),
     earlier_pass_modes: PassModeSet = EMPTY_PASS_MODE_SET,
@@ -588,10 +753,8 @@ def plan_unit_calls(
         pass_definition,
         glossary,
         retry_attempt,
-        effective_target_language(
-            run_context.target_language, pass_definition.target_language
-        ),
-        run_context.source_language,
+        effective_language=pass_definition.target,
+        source_language=run_context.source,
     )
     working_text_is_translated = earlier_passes_translated_text(earlier_pass_modes)
 
@@ -637,17 +800,15 @@ def plan_retranslation_calls(
     work_paragraphs: tuple[str, ...],
     flagged: tuple[int, ...],
     separators: tuple[str, ...],
-    analysis: str | None,
+    analysis: str,
     glossary: tuple[GlossaryEntry, ...] = (),
 ) -> tuple[UnitCall, ...]:
     model, parameters = resolve_call_settings(run_context.config, pass_definition)
     call_salt = retranslation_salt(
         pass_definition,
         glossary,
-        effective_target_language(
-            run_context.target_language, pass_definition.target_language
-        ),
-        run_context.source_language,
+        effective_language=pass_definition.target,
+        source_language=run_context.source,
     )
 
     def neighbour_context(index: int) -> tuple[str, ...]:

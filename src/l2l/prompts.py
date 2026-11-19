@@ -8,14 +8,17 @@ from typing import Final, Literal, final, get_args
 lazy from collections.abc import Mapping
 
 from l2l.languages import (
-    AUTO_SOURCE_LANGUAGE,
-    MIXED_SOURCE_LANGUAGE,
     NON_LANGUAGE_CODES,
-    expected_target_scripts,
-    language_base_and_region,
-    normalized_source_language,
+    AutoSource,
+    MixedSource,
+    SourceLanguage,
+    TargetLanguage,
+    TargetLanguageVerdict,
+    UnknownTargetLanguage,
     scripts_description,
     source_language_description,
+    target_language_base_code,
+    target_language_scripts,
 )
 
 PromptSectionName = Literal[
@@ -47,6 +50,12 @@ PROMPT_SECTION_NAMES: Final[tuple[PromptSectionName, ...]] = (
 PromptRole = Literal["translator", "reviewer", "analyser"]
 
 PROMPT_ROLES: Final[tuple[PromptRole, ...]] = ("translator", "reviewer", "analyser")
+
+# custom passes keep their own instruction text instead of a built-in role
+# rendering, so the selection literal names that mode directly
+type PromptSelection = PromptRole | Literal["custom"]
+
+CUSTOM_PROMPT_SELECTION: Final = "custom"
 
 PromptSectionOrigin = Literal[
     "built-in", "global-inline", "global-file", "pass-inline", "pass-file"
@@ -130,34 +139,41 @@ OutputParagraphs = Literal["exact", "approximate"]
 
 @final
 @dataclass(frozen=True, slots=True)
-class OutputPolicy:
-    paragraphs: OutputParagraphs = "exact"
-    maximum_characters: int | None = None
+class ParagraphToleranceDisabled:
+    pass
 
 
 @final
 @dataclass(frozen=True, slots=True)
-class OutputPolicyPatch:
-    paragraphs: OutputParagraphs | None = None
-    maximum_characters: int | None = None
+class ParagraphToleranceWithin:
+    count: int
 
-    def merge(self, extra: OutputPolicyPatch) -> OutputPolicyPatch:
-        return OutputPolicyPatch(
-            paragraphs=(
-                extra.paragraphs if extra.paragraphs is not None else self.paragraphs
-            ),
-            maximum_characters=(
-                extra.maximum_characters
-                if extra.maximum_characters is not None
-                else self.maximum_characters
-            ),
-        )
 
-    def resolved(self) -> OutputPolicy:
-        return OutputPolicy(
-            paragraphs=self.paragraphs or "exact",
-            maximum_characters=self.maximum_characters,
-        )
+type ParagraphTolerance = ParagraphToleranceDisabled | ParagraphToleranceWithin
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class UnlimitedCharacters:
+    pass
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class CharacterLimit:
+    count: int
+
+
+type MaximumCharacters = UnlimitedCharacters | CharacterLimit
+
+DEFAULT_MAXIMUM_CHARACTERS: Final[MaximumCharacters] = UnlimitedCharacters()
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class OutputPolicy:
+    paragraphs: OutputParagraphs = "exact"
+    maximum_characters: MaximumCharacters = DEFAULT_MAXIMUM_CHARACTERS
 
 
 REVIEWER_ROLE_TEXT: Final = (
@@ -265,36 +281,6 @@ class StylePolicy:
     register_fidelity: StyleRegisterFidelity = "preserve"
 
 
-@final
-@dataclass(frozen=True, slots=True)
-class StylePolicyPatch:
-    formality: StyleFormality | None = None
-    honorifics: StyleHonorifics | None = None
-    register_fidelity: StyleRegisterFidelity | None = None
-
-    def merge(self, extra: StylePolicyPatch) -> StylePolicyPatch:
-        return StylePolicyPatch(
-            formality=(
-                extra.formality if extra.formality is not None else self.formality
-            ),
-            honorifics=(
-                extra.honorifics if extra.honorifics is not None else self.honorifics
-            ),
-            register_fidelity=(
-                extra.register_fidelity
-                if extra.register_fidelity is not None
-                else self.register_fidelity
-            ),
-        )
-
-    def resolved(self) -> StylePolicy:
-        return StylePolicy(
-            formality=self.formality or "preserve",
-            honorifics=self.honorifics or "keep",
-            register_fidelity=self.register_fidelity or "preserve",
-        )
-
-
 TARGET_REGION_LABELS: Final[Mapping[tuple[str, str], str]] = MappingProxyType(
     {
         ("en", "AU"): "Australian English",
@@ -363,17 +349,18 @@ HONORIFICS_GUIDANCE_TEXTS: Final[Mapping[StyleHonorifics, str]] = MappingProxyTy
 )
 
 
-def target_region_guidance_text(target_language: str) -> str:
-    components = language_base_and_region(target_language)
-    if components is None:
-        return ""
+def target_region_guidance_text(target_language: TargetLanguageVerdict) -> str:
+    match target_language:
+        case TargetLanguage(base=base, region=region):
+            label = TARGET_REGION_LABELS.get((base, region))
+            return f"Use {label} spelling and conventions." if label else ""
 
-    label = TARGET_REGION_LABELS.get(components)
-    return f"Use {label} spelling and conventions." if label else ""
+        case _:
+            return ""
 
 
-def target_scripts_guidance_text(target_language: str) -> str:
-    scripts = expected_target_scripts(target_language)
+def target_scripts_guidance_text(target_language: TargetLanguageVerdict) -> str:
+    scripts = target_language_scripts(target_language)
     if not scripts:
         return ""
 
@@ -383,44 +370,52 @@ def target_scripts_guidance_text(target_language: str) -> str:
     )
 
 
-def source_preset_guidance_text(source_language: str) -> str:
-    normalized = normalized_source_language(source_language)
-    if normalized in (AUTO_SOURCE_LANGUAGE, MIXED_SOURCE_LANGUAGE):
-        return MIXED_SOURCE_GUIDANCE_TEXT if normalized == MIXED_SOURCE_LANGUAGE else ""
+def source_preset_guidance_text(source_language: SourceLanguage) -> str:
+    match source_language:
+        case AutoSource():
+            return ""
 
-    components = language_base_and_region(normalized)
-    if components is None:
-        return ""
+        case MixedSource():
+            return MIXED_SOURCE_GUIDANCE_TEXT
 
-    base = components[0]
-    if base == "zh":
-        return CHINESE_SOURCE_GUIDANCE_TEXT
+        case UnknownTargetLanguage() | TargetLanguage(base=""):
+            # a recognized language without a base subtag (e.g. `und-Latn`)
+            # has no source preset either
+            return ""
 
-    if base == "ja":
-        return JAPANESE_SOURCE_GUIDANCE_TEXT
+        case TargetLanguage(base="zh"):
+            return CHINESE_SOURCE_GUIDANCE_TEXT
 
-    if base in NON_LANGUAGE_CODES:
-        return ""
+        case TargetLanguage(base="ja"):
+            return JAPANESE_SOURCE_GUIDANCE_TEXT
 
-    return GENERIC_SOURCE_GUIDANCE_TEXT
+        case TargetLanguage(base=base) if base in NON_LANGUAGE_CODES:
+            return ""
 
-
-def honorifics_guidance_text(source_language: str, policy: StylePolicy) -> str:
-    components = language_base_and_region(normalized_source_language(source_language))
-    if components is None or components[0] not in JAPANESE_KOREAN_SOURCE_BASES:
-        return ""
-
-    return HONORIFICS_GUIDANCE_TEXTS[policy.honorifics]
+        case _:
+            return GENERIC_SOURCE_GUIDANCE_TEXT
 
 
-def formality_guidance_text(target_language: str, policy: StylePolicy) -> str:
+def honorifics_guidance_text(
+    source_language: SourceLanguage, policy: StylePolicy
+) -> str:
+    match source_language:
+        case TargetLanguage(base=base) if base in JAPANESE_KOREAN_SOURCE_BASES:
+            return HONORIFICS_GUIDANCE_TEXTS[policy.honorifics]
+
+        case _:
+            return ""
+
+
+def formality_guidance_text(
+    target_language: TargetLanguageVerdict, policy: StylePolicy
+) -> str:
     if policy.formality == "preserve":
         return ""
 
-    components = language_base_and_region(target_language)
-    base = components[0] if components else ""
-    pronoun_rule = FORMALITY_PRONOUNS.get((base, policy.formality))
-    if pronoun_rule is not None:
+    base = target_language_base_code(target_language)
+    pronoun_rule = FORMALITY_PRONOUNS.get((base, policy.formality), "")
+    if pronoun_rule:
         return pronoun_rule
 
     if base == "ja":
@@ -478,6 +473,15 @@ uses ASCII characters only.
 """
 
 
+def paragraphs_for_tolerance(tolerance: ParagraphTolerance) -> OutputParagraphs:
+    match tolerance:
+        case ParagraphToleranceDisabled() | ParagraphToleranceWithin(0):
+            return "exact"
+
+        case ParagraphToleranceWithin():
+            return "approximate"
+
+
 def paragraph_rule_text(exact_paragraphs: bool) -> str:
     return (
         EXACT_PARAGRAPH_RULE_TEXT
@@ -503,8 +507,8 @@ class PromptSections:
         extra = frozenset(self.texts) - frozenset(get_args(PromptSectionName))
         if missing or extra:
             section_names = ", ".join(PROMPT_SECTION_NAMES)
-            msg = f"prompt sections must cover exactly {section_names}"
-            raise ValueError(msg)
+            message = f"prompt sections must cover exactly {section_names}"
+            raise ValueError(message)
 
     def assembled(self) -> str:
         stripped = {
@@ -526,20 +530,22 @@ class PromptSections:
         )
 
 
-def instruction_with_languages(
-    instruction: str, source_language: str, target_language: str
+def instruction_with_parsed_languages(
+    instruction: str,
+    source_language: SourceLanguage,
+    target_language: TargetLanguageVerdict,
 ) -> str:
     return instruction.replace(
         "{source_language}", source_language_description(source_language)
-    ).replace("{target_language}", target_language)
+    ).replace("{target_language}", target_language.text)
 
 
 @final
 @dataclass(frozen=True, kw_only=True, slots=True)
 class PassPromptRequest:
     role: PromptRole
-    source_language: str
-    target_language: str
+    source_language: SourceLanguage
+    target_language: TargetLanguageVerdict
     output_policy: OutputPolicy = field(default_factory=OutputPolicy)
     style_policy: StylePolicy = field(default_factory=StylePolicy)
     overrides: Mapping[PromptSectionName, str] = MappingProxyType({})
@@ -657,17 +663,22 @@ def generated_guidance_fragments(
     )
 
 
+def maximum_characters_rule_text(maximum_characters: MaximumCharacters) -> str:
+    match maximum_characters:
+        case CharacterLimit(count):
+            return MAXIMUM_CHARACTERS_RULE_TEXT % count
+
+        case UnlimitedCharacters():
+            return ""
+
+
 def generated_output_rule_text(request: PassPromptRequest) -> str:
     if request.role not in ("translator", "reviewer"):
         return ""
 
     return joined_fragments(
         paragraph_rule_text(request.output_policy.paragraphs == "exact"),
-        (
-            MAXIMUM_CHARACTERS_RULE_TEXT % request.output_policy.maximum_characters
-            if request.output_policy.maximum_characters is not None
-            else ""
-        ),
+        maximum_characters_rule_text(request.output_policy.maximum_characters),
     )
 
 
@@ -683,7 +694,7 @@ def render_pass_prompt(request: PassPromptRequest) -> RenderedPassPrompt:
     for name, fragment in generated_guidance_fragments(request).items():
         sections[name] = merged_output_rules(sections[name], fragment)
     prompt_sections = PromptSections(MappingProxyType(sections))
-    instruction = instruction_with_languages(
+    instruction = instruction_with_parsed_languages(
         prompt_sections.assembled(),
         request.source_language,
         request.target_language,

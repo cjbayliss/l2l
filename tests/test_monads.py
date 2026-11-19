@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: CC0-1.0
 
 import threading
+from functools import reduce
 from typing import final
 lazy from types import TracebackType
+
+from hypothesis import given
+from hypothesis import strategies as st
 
 from l2l.monads import (
     IO,
     Cons,
+    ConsList,
     Err,
     IOResult,
     Ok,
@@ -285,19 +290,47 @@ def test_ref_gate_drops_items_once_the_flag_is_set() -> None:
 
 
 def test_cons_prepends_and_materialises_in_order() -> None:
-    items = cons(1)
+    items: ConsList[int] = ()
+    items = cons(1, items)
     items = cons(2, items)
     items = cons(3, items)
     assert cons_to_tuple(items) == (1, 2, 3)
-    assert cons_to_tuple(None) == ()
-    assert cons("x") == Cons("x", None)
+    assert cons_to_tuple(()) == ()
+    assert cons("x") == (Cons("x"),)
+
+
+def test_cons_to_tuple_handles_deep_lists() -> None:
+    assert cons_to_tuple(cons_all(range(2_000))) == tuple(range(2_000))
 
 
 def test_cons_all_accumulates_head_items_before_the_tail() -> None:
     items = cons_all(("b", "c"), cons("a"))
     assert cons_to_tuple(items) == ("a", "b", "c")
     assert cons_all((), cons("a")) == cons("a")
-    assert cons_all(()) is None
+    assert cons_all(()) == ()
+
+
+@given(st.lists(st.integers()))
+def test_cons_all_round_trips_through_cons_to_tuple(heads: list[int]) -> None:
+    assert cons_to_tuple(cons_all(heads)) == tuple(heads)
+
+
+@given(st.lists(st.integers()), st.lists(st.integers()))
+def test_cons_all_appends_heads_after_the_tail(
+    heads: list[int], tail_heads: list[int]
+) -> None:
+    tail = cons_all(tail_heads)
+    assert cons_to_tuple(cons_all(heads, tail)) == tuple(tail_heads) + tuple(heads)
+
+
+@given(st.lists(st.integers()))
+def test_repeated_cons_appends_each_head_in_order(heads: list[int]) -> None:
+    empty: ConsList[int] = ()
+
+    def append(items: ConsList[int], head: int) -> ConsList[int]:
+        return cons(head, items)
+
+    assert cons_to_tuple(reduce(append, heads, empty)) == tuple(heads)
 
 
 def test_io_catch_result_catches_exceptions_in_result_channel() -> None:

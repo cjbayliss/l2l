@@ -10,14 +10,16 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass, replace
 from functools import reduce
-from itertools import accumulate, chain
+from itertools import accumulate, chain, islice
+from types import MappingProxyType
 from typing import Final, final
-lazy from collections.abc import Mapping
+lazy from collections.abc import Callable, Mapping
 
 from unicodedataplus import script_extensions as unicode_script_extensions
 
 from l2l.json_values import JsonObject, JsonValue, is_json_object
-from l2l.monads import NOTHING, Just, Maybe, maybe_or_else
+from l2l.monads import Err, Ok, Result, result_bind, result_map_error
+lazy from l2l.settings import ParagraphGrouping, ParagraphsPerCall, TokenBudgetGrouping
 
 
 @final
@@ -30,11 +32,42 @@ class Usage:
 
 @final
 @dataclass(frozen=True, slots=True)
+class ReportedUsage:
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    cost: float = 0.0
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class UsageNotReported:
+    pass
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class ValidatedOutput:
+    pass
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class UnvalidatedOutput:
+    problem: str
+
+
+type OutputVerdict = ValidatedOutput | UnvalidatedOutput
+
+
+VALIDATED_OUTPUT: Final = ValidatedOutput()
+
+
+@final
+@dataclass(frozen=True, slots=True)
 class Translated:
     text: str
     usage: Usage
-    validated: bool = True
-    problem: str | None = None
+    verdict: OutputVerdict = VALIDATED_OUTPUT
 
 
 CJK_RANGES: Final[tuple[tuple[int, int], ...]] = (
@@ -140,20 +173,23 @@ def make_chunks(
 
 
 def paragraph_groups(
-    paragraphs: tuple[str, ...], paragraphs_per_call: int, budget: int
+    paragraphs: tuple[str, ...], paragraph_grouping: ParagraphGrouping, budget: int
 ) -> tuple[tuple[str, ...], ...]:
-    if paragraphs_per_call == 0:
-        return make_chunks(paragraphs, budget)
+    match paragraph_grouping:
+        case TokenBudgetGrouping():
+            return make_chunks(paragraphs, budget)
 
-    def batch(start: int) -> tuple[tuple[str, ...], ...]:
-        batch_paragraphs = paragraphs[start : start + paragraphs_per_call]
-        return group_units_to_budget(batch_paragraphs, budget)
+        case ParagraphsPerCall(count):
 
-    return tuple(
-        chain.from_iterable(
-            batch(start) for start in range(0, len(paragraphs), paragraphs_per_call)
-        )
-    )
+            def batch(start: int) -> tuple[tuple[str, ...], ...]:
+                batch_paragraphs = paragraphs[start : start + count]
+                return group_units_to_budget(batch_paragraphs, budget)
+
+            return tuple(
+                chain.from_iterable(
+                    batch(start) for start in range(0, len(paragraphs), count)
+                )
+            )
 
 
 def split_sentences(text: str, boundary_characters: str) -> tuple[str, ...]:
@@ -203,20 +239,31 @@ def unit_separators(
     )
 
 
+@final
+@dataclass(frozen=True, slots=True)
+class RegroupingProblem:
+    paragraph_count: int
+    planned_count: int
+
+
 def regroup_by_plan(
     paragraphs: tuple[str, ...], plan: tuple[tuple[str, ...], ...]
-) -> Maybe[tuple[tuple[str, ...], ...]]:
-    if len(paragraphs) != sum(map(len, plan)):
-        return NOTHING
+) -> Result[tuple[tuple[str, ...], ...], RegroupingProblem]:
+    planned_count = sum(map(len, plan))
+    if len(paragraphs) != planned_count:
+        return Err(
+            RegroupingProblem(
+                paragraph_count=len(paragraphs), planned_count=planned_count
+            )
+        )
 
-    # `accumulate` yields one boundary more than there are plan chunks (the
-    # trailing end of the last unit); that extra boundary pairs with no
-    # chunk, so the zip deliberately truncates it instead of failing.
-    return Just(
+    return Ok(
         tuple(
             tuple(paragraphs[start : start + len(chunk)])
             for start, chunk in zip(
-                accumulate(map(len, plan), initial=0), plan, strict=False
+                islice(accumulate(map(len, plan), initial=0), len(plan)),
+                plan,
+                strict=True,
             )
         )
     )
@@ -225,37 +272,80 @@ def regroup_by_plan(
 FLOAT_PATTERN: Final = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 
 
-def parse_float(value: object) -> Maybe[float]:
+@final
+@dataclass(frozen=True, slots=True)
+class NumberProblem:
+    value: object
+
+
+def parse_float(value: object) -> Result[float, NumberProblem]:
     if isinstance(value, bool):
-        return NOTHING
+        return Err(NumberProblem(value))
 
     if isinstance(value, (int, float)):
-        return Just(float(value))
+        return Ok(float(value))
 
     if isinstance(value, str) and FLOAT_PATTERN.fullmatch(value.strip()):
-        return Just(float(value))
+        return Ok(float(value))
 
-    return NOTHING
-
-
-def zero_float() -> float:
-    return 0.0
+    return Err(NumberProblem(value))
 
 
-def parse_cost(value: object) -> float:
-    return maybe_or_else(parse_float(value), zero_float)
+def parse_token_count(value: object) -> Result[int, NumberProblem]:
+    return result_bind(parse_float(value), require_integral)
 
 
-def parse_tokens(value: object) -> int:
-    return int(maybe_or_else(parse_float(value), zero_float))
+def require_integral(value: float) -> Result[int, NumberProblem]:
+    if value.is_integer():
+        return Ok(int(value))
+
+    return Err(NumberProblem(value))
 
 
-def add_usage(usage: Usage, reported: Mapping[str, object]) -> Usage:
+USAGE_KEYS: Final = ("prompt_tokens", "completion_tokens", "cost")
+
+
+def reported_usage_field[T](
+    raw: JsonObject,
+    key: str,
+    parse: Callable[[object], Result[T, NumberProblem]],
+    absent: T,
+) -> Result[T, UsageNotReported]:
+    if key not in raw:
+        return Ok(absent)
+
+    return result_map_error(parse(raw[key]), lambda _problem: UsageNotReported())
+
+
+def parse_reported_usage(raw: object) -> Result[ReportedUsage, UsageNotReported]:
+    # A usage object without any value carries no information; reporting it
+    # as present would suppress the token estimate downstream. A field that is
+    # present but unparseable likewise leaves nothing usable to report, so the
+    # whole report is refused instead of silently becoming zero.
+    if not is_json_object(raw):
+        return Err(UsageNotReported())
+
+    fields = (
+        reported_usage_field(raw, "prompt_tokens", parse_token_count, 0),
+        reported_usage_field(raw, "completion_tokens", parse_token_count, 0),
+        reported_usage_field(raw, "cost", parse_float, 0.0),
+    )
+    match fields:
+        case (Ok(prompt_tokens), Ok(completion_tokens), Ok(cost)):
+            if not any(key in raw for key in USAGE_KEYS):
+                return Err(UsageNotReported())
+
+            return Ok(ReportedUsage(prompt_tokens, completion_tokens, cost))
+
+        case _:
+            return Err(UsageNotReported())
+
+
+def add_usage(usage: Usage, reported: ReportedUsage) -> Usage:
     return Usage(
-        prompt_tokens=usage.prompt_tokens + parse_tokens(reported.get("prompt_tokens")),
-        completion_tokens=usage.completion_tokens
-        + parse_tokens(reported.get("completion_tokens")),
-        cost=usage.cost + parse_cost(reported.get("cost")),
+        prompt_tokens=usage.prompt_tokens + reported.prompt_tokens,
+        completion_tokens=usage.completion_tokens + reported.completion_tokens,
+        cost=usage.cost + reported.cost,
     )
 
 
@@ -289,7 +379,19 @@ def has_alphanumeric_characters(text: str) -> bool:
     return any(char.isalnum() for char in text)
 
 
-UNKNOWN_SCRIPT: Final = ""
+@final
+@dataclass(frozen=True, slots=True)
+class KnownScript:
+    code: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class UnknownScript:
+    pass
+
+
+type Script = KnownScript | UnknownScript
 
 
 def character_scripts(character: str) -> tuple[str, ...]:
@@ -299,21 +401,26 @@ def character_scripts(character: str) -> tuple[str, ...]:
     return tuple(str(script) for script in unicode_script_extensions(character))
 
 
-def letter_script(character: str) -> str:
+def letter_script(character: str) -> Script:
     scripts = character_scripts(character)
-    return scripts[0] if scripts else UNKNOWN_SCRIPT
+    return KnownScript(scripts[0]) if scripts else UnknownScript()
 
 
-def dominant_script(text: str) -> str:
-    scripts = tuple(script for script in map(letter_script, text) if script)
+def dominant_script(text: str) -> Script:
+    scripts = tuple(
+        script.code
+        for script in map(letter_script, text)
+        if isinstance(script, KnownScript)
+    )
     tallies = Counter(scripts)
-    return max(
-        ((count, script) for script, count in tallies.items()),
-        default=(0, UNKNOWN_SCRIPT),
-    )[1]
+    if not tallies:
+        return UnknownScript()
+
+    code = max((count, script) for script, count in tallies.items())[1]
+    return KnownScript(code)
 
 
-def source_script(paragraphs: tuple[str, ...]) -> str:
+def source_script(paragraphs: tuple[str, ...]) -> Script:
     return dominant_script("".join(paragraphs))
 
 
@@ -364,7 +471,12 @@ def paragraph_is_in_target_script(output: str, target_scripts: tuple[str, ...]) 
     if not target_scripts:
         return all(char.isascii() for char in output if char.isalpha())
 
-    return dominant_script(output) in target_scripts
+    match dominant_script(output):
+        case KnownScript(code=code):
+            return code in target_scripts
+
+        case UnknownScript():
+            return False
 
 
 def excerpt(text: str, limit: int = 60) -> str:
@@ -402,19 +514,19 @@ class AsciiDrop:
 
 def drop_non_ascii(
     text: str, character_map: Mapping[str, str], attempts: int, index: int
-) -> tuple[str, Maybe[AsciiDrop]]:
+) -> tuple[str, tuple[AsciiDrop, ...]]:
     if text.isascii():
-        return text, NOTHING
+        return text, ()
 
     fallback = to_ascii_mechanical(text, character_map)
     if fallback.isascii():
-        return fallback, NOTHING
+        return fallback, ()
 
     return (
         re.sub(
             r"  +", " ", "".join(character for character in text if character.isascii())
         ),
-        Just(AsciiDrop(index, non_ascii_sample(text), attempts)),
+        (AsciiDrop(index, non_ascii_sample(text), attempts),),
     )
 
 
@@ -422,26 +534,20 @@ THINK_OPEN: Final = "<think>"
 THINK_CLOSE: Final = "</think>"
 
 
-def split_think_close(text: str) -> tuple[str, str] | None:
-    index = text.find(THINK_CLOSE)
-    if index < 0:
-        return None
-
-    return text[:index], text[index + len(THINK_CLOSE) :]
+def split_think_close(text: str) -> tuple[str, str, str]:
+    return text.partition(THINK_CLOSE)
 
 
-def strip_think_tag(content: str) -> tuple[str, Maybe[str]]:
+def strip_think_tag(content: str) -> tuple[str, str]:
     stripped = content.lstrip()
     if not stripped.startswith(THINK_OPEN):
-        return content, NOTHING
+        return content, ""
 
-    reasoning = stripped[len(THINK_OPEN) :]
-    closed = split_think_close(reasoning)
-    if closed is None:
-        return "", Just(reasoning.strip())
+    captured, close_tag, visible = split_think_close(stripped[len(THINK_OPEN) :])
+    if close_tag:
+        return visible, captured.strip()
 
-    captured, visible = closed
-    return visible, Just(captured.strip())
+    return "", captured.strip()
 
 
 @final
@@ -468,95 +574,107 @@ class SseMalformed:
     data: str
 
 
-type SseFrame = SseDone | SseEvent | SseMalformed | None
+type SseFrame = SseDone | SseEvent | SseMalformed
 
 
-def decode_sse_data(data: str) -> SseFrame:
+def decode_sse_data(data: str) -> tuple[SseFrame, ...]:
     if not data:
-        return None
+        return ()
 
     if data == "[DONE]":
-        return SseDone()
+        return (SseDone(),)
 
     try:
         loaded = json.loads(data)
     except json.JSONDecodeError:
-        return SseMalformed(data)
+        return (SseMalformed(data),)
 
     if is_json_object(loaded):
-        return SseEvent(loaded)
+        return (SseEvent(loaded),)
 
-    return None
+    return (SseMalformed(data),)
 
 
-def sse_step(state: SseState, raw_line: bytes) -> tuple[SseState, SseFrame]:
-    line = raw_line.decode("utf-8", "replace").strip("\r\n")
-    if line == "":
-        if not state.pending_data:
-            return state, None
+def sse_step(state: SseState, raw_line: bytes) -> tuple[SseState, tuple[SseFrame, ...]]:
+    try:
+        line = raw_line.decode("utf-8").strip("\r\n")
+    except UnicodeDecodeError:
+        # The undecodable line is surfaced as a malformed frame; the lossy
+        # decoding here is only for the diagnostic message, never parsed on.
+        return state, (SseMalformed(raw_line.decode("utf-8", "replace")),)
 
-        return SseState(), decode_sse_data("\n".join(state.pending_data))
+    match line:
+        case "" if not state.pending_data:
+            return state, ()
 
-    if line.startswith(":"):
-        return state, None
+        case "":
+            return SseState(), decode_sse_data("\n".join(state.pending_data))
 
-    if line.startswith("data:"):
-        payload = line[len("data:") :].removeprefix(" ")
+        case comment_line if comment_line.startswith(":"):
+            return state, ()
 
-        return replace(state, pending_data=(*state.pending_data, payload)), None
+        case data_line if data_line.startswith("data:"):
+            payload = data_line[len("data:") :].removeprefix(" ")
 
-    return state, None
+            return replace(state, pending_data=(*state.pending_data, payload)), ()
+
+        case _:
+            return state, ()
 
 
 @final
 @dataclass(frozen=True, slots=True)
-class ThinkState:
-    scanning_opening_tag: bool = True
-    inside_reasoning: bool = False
+class SeekingOpeningTag:
     buffered_text: str = ""
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class InsideReasoning:
+    buffered_text: str = ""
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class OutsideThinking:
+    pass
+
+
+type ThinkingState = SeekingOpeningTag | InsideReasoning | OutsideThinking
 
 
 def buffered_close_length() -> int:
     return len(THINK_CLOSE) - 1
 
 
-def think_step(state: ThinkState, text: str) -> tuple[ThinkState, bool, str]:
-    if not state.scanning_opening_tag and not state.inside_reasoning:
-        return (
-            ThinkState(False, False, ""),
-            False,
-            state.buffered_text + text,
-        )
+def think_step(state: ThinkingState, text: str) -> tuple[ThinkingState, bool, str]:
+    match state:
+        case OutsideThinking():
+            return OutsideThinking(), False, text
 
-    searched = state.buffered_text + text
-    if state.inside_reasoning:
-        closed = split_think_close(searched)
-        if closed is None:
-            return (
-                ThinkState(False, True, searched[-buffered_close_length() :]),
-                True,
-                "",
-            )
+        case InsideReasoning(buffered_text):
+            searched = buffered_text + text
+            _captured, close_tag, visible = split_think_close(searched)
+            if close_tag:
+                return OutsideThinking(), True, visible
 
-        return ThinkState(False, False, ""), True, closed[1]
+            return InsideReasoning(searched[-buffered_close_length() :]), True, ""
 
-    stripped = searched.lstrip()
-    if stripped.startswith(THINK_OPEN):
-        rest = stripped[len(THINK_OPEN) :]
-        closed = split_think_close(rest)
-        if closed is None:
-            return (
-                ThinkState(True, True, rest[-buffered_close_length() :]),
-                True,
-                "",
-            )
+        case SeekingOpeningTag(buffered_text):
+            searched = buffered_text + text
+            stripped = searched.lstrip()
+            if stripped.startswith(THINK_OPEN):
+                rest = stripped[len(THINK_OPEN) :]
+                _captured, close_tag, visible = split_think_close(rest)
+                if close_tag:
+                    return OutsideThinking(), True, visible
 
-        return ThinkState(False, False, ""), True, closed[1]
+                return InsideReasoning(rest[-buffered_close_length() :]), True, ""
 
-    if THINK_OPEN.startswith(stripped):
-        return ThinkState(True, False, searched[-len(THINK_CLOSE) :]), False, ""
+            if THINK_OPEN.startswith(stripped):
+                return SeekingOpeningTag(searched[-len(THINK_CLOSE) :]), False, ""
 
-    return ThinkState(False, False, ""), False, searched
+            return OutsideThinking(), False, searched
 
 
 def cache_path(cache_directory: str, key: str) -> str:
@@ -566,12 +684,15 @@ def cache_path(cache_directory: str, key: str) -> str:
 CACHE_SALT_VERSION: Final = "6"
 
 
+EMPTY_CACHE_OVERRIDES: Final[Mapping[str, JsonValue]] = MappingProxyType({})
+
+
 def cache_key(
     chunk_text: str,
     model: str,
     pass_salt: str = "",
     work_text: str = "",
-    overrides: Mapping[str, JsonValue] | None = None,
+    overrides: Mapping[str, JsonValue] = EMPTY_CACHE_OVERRIDES,
     context: str = "",
     translated_context: str = "",
     analysis: str = "",

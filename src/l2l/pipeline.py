@@ -7,22 +7,23 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import partial, reduce
 from itertools import accumulate
-from typing import TextIO, final
+from typing import Final, TextIO, assert_never, final
 
 from l2l.ascii import enforce_pass_ascii
 from l2l.cache import (
-    always_acceptable,
     cache_lookup,
     cached_translation,
-    non_empty,
-    store_translation,
+    parse_non_empty_text,
+    parse_raw_text,
+    parse_validated_translation,
+    storable_translated_text,
+    store_result,
 )
-from l2l.effects import now, write_glossary_file, write_stdout
+from l2l.effects import CacheMiss, now, write_glossary_file, write_stdout
 from l2l.errors import (
     TranslationError,
     describe,
     fail_budget,
-    fail_config,
     fail_invalid_output,
     fail_pass,
     fail_unit,
@@ -41,9 +42,9 @@ from l2l.glossary import (
 )
 from l2l.http import RepairOutcome, RepairPolicy, chat, repaired_call
 from l2l.languages import (
-    expected_target_scripts,
     script_description,
     scripts_description,
+    target_language_scripts,
 )
 from l2l.messages import (
     analysis_information_message,
@@ -73,8 +74,6 @@ from l2l.messages import (
 from l2l.monads import (
     IO,
     Err,
-    Just,
-    Maybe,
     Ok,
     Reference,
     Result,
@@ -87,21 +86,31 @@ from l2l.monads import (
     io_result_bind,
     io_result_map,
     io_traverse,
-    maybe_either,
-    maybe_or,
     modify_reference,
     new_reference,
+    result_bind,
     result_map,
     result_sequence,
 )
 from l2l.plans import (
     EMPTY_PASS_MODE_SET,
+    AlignedWorkGroups,
+    Draft,
+    DraftText,
+    MissingSource,
+    NoDraft,
+    OutsideTolerance,
     PassModeSet,
     PassPlan,
+    PassthroughParagraph,
+    RegroupedWorkGroups,
+    TranslatableChunk,
     UnitCall,
+    WithinTolerance,
     build_pass_user,
     build_unit_retry_user,
     glossary_term_problem,
+    paragraph_count_verdict,
     pass_chunk_plans,
     plan_information_message,
     plan_retranslation_calls,
@@ -113,16 +122,31 @@ from l2l.plans import (
     unit_output_problem,
     verbose_log,
 )
-from l2l.prompts import instruction_with_languages
+from l2l.prompts import (
+    ParagraphToleranceDisabled,
+    ParagraphToleranceWithin,
+    instruction_with_parsed_languages,
+)
 from l2l.settings import (
+    AnalysisOperation,
+    ParagraphsPerCall,
     PassDefinition,
-    effective_target_language,
+    ReviewOperation,
+    TokenBudgetGrouping,
+    TranslateOperation,
+    UpdateGlossaryOperation,
     pass_salt,
     resolve_call_settings,
 )
 from l2l.text import (
+    VALIDATED_OUTPUT,
+    KnownScript,
+    OutputVerdict,
     Translated,
+    UnknownScript,
+    UnvalidatedOutput,
     Usage,
+    ValidatedOutput,
     cache_key,
     count_paragraphs,
     ensure_blank_line_separators,
@@ -131,7 +155,6 @@ from l2l.text import (
     make_chunks,
     paragraph_groups,
     paragraph_is_in_target_script,
-    paragraph_is_translatable,
     separator_at,
     source_script,
     split_paragraphs,
@@ -143,7 +166,7 @@ from l2l.text import (
 )
 lazy from l2l.console import Console
 lazy from l2l.context import Context
-lazy from l2l.exit_state import ExitKind, ExitState
+lazy from l2l.exit_state import ExitKind, ExitMessage, ExitState
 lazy from l2l.json_values import JsonValue
 
 
@@ -151,20 +174,43 @@ lazy from l2l.json_values import JsonValue
 @dataclass(frozen=True, kw_only=True, slots=True)
 class State:
     text: str
-    analysis: str | None
+    analysis: str
     usage: Usage
-    validated: bool
-    problem: str | None
+    verdict: OutputVerdict
     glossary: tuple[GlossaryEntry, ...]
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class TranslatedReply:
+    text: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class KeptInTargetScript:
+    text: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class UnresolvedReply:
+    pass
+
+
+type RetranslationVerdict = TranslatedReply | KeptInTargetScript | UnresolvedReply
+
+
+UNRESOLVED_REPLY: Final[UnresolvedReply] = UnresolvedReply()
 
 
 @final
 @dataclass(frozen=True, kw_only=True, slots=True)
 class UnitResult:
     text: str
-    validated: bool
+    verdict: OutputVerdict
     usage: Usage
-    problem: str | None = None
+    retranslation: RetranslationVerdict = UNRESOLVED_REPLY
 
 
 @final
@@ -191,19 +237,42 @@ StateResult = Result[State, TranslationError]
 PassRetry = Callable[[Usage, float], IO[StateResult]]
 
 
+def same_mode_retry(
+    execution: PassExecution, state: State, next_attempt: int
+) -> PassRetry:
+    def retry(accumulated: Usage, retry_started: float) -> IO[StateResult]:
+        return run_pass_attempt(
+            execution,
+            replace(state, usage=accumulated),
+            retry_started,
+            retry_attempt=next_attempt,
+        )
+
+    return retry
+
+
+def combined_output_verdict(
+    current: OutputVerdict, latest: OutputVerdict
+) -> OutputVerdict:
+    match latest:
+        case UnvalidatedOutput():
+            return latest
+
+        case ValidatedOutput():
+            return current
+
+
 def state_with_output(
     state: State,
     text: str,
     usage: Usage,
-    validated: bool,
-    problem: str | None,
+    verdict: OutputVerdict,
 ) -> State:
     return replace(
         state,
         text=text,
         usage=usage,
-        validated=state.validated and validated,
-        problem=problem if problem is not None else state.problem,
+        verdict=combined_output_verdict(state.verdict, verdict),
     )
 
 
@@ -223,12 +292,10 @@ def run_analysis(
     usage: Usage,
 ) -> IO[Result[Translated, TranslationError]]:
     model, parameters = resolve_call_settings(run_context.config, pass_definition)
-    instruction = instruction_with_languages(
+    instruction = instruction_with_parsed_languages(
         pass_definition.instruction,
-        run_context.source_language,
-        effective_target_language(
-            run_context.target_language, pass_definition.target_language
-        ),
+        run_context.source,
+        pass_definition.target,
     )
     return io_result_map(
         chat(
@@ -250,12 +317,10 @@ def analyze_document(
     full_text: str,
     usage: Usage,
 ) -> IO[Result[Translated, TranslationError]]:
-    instruction = instruction_with_languages(
+    instruction = instruction_with_parsed_languages(
         pass_definition.instruction,
-        run_context.source_language,
-        effective_target_language(
-            run_context.target_language, pass_definition.target_language
-        ),
+        run_context.source,
+        pass_definition.target,
     )
     budget = max(
         run_context.config.maximum_tokens
@@ -290,6 +355,7 @@ def pass_cache_key(
     glossary: tuple[GlossaryEntry, ...] = (),
 ) -> tuple[str, str, Mapping[str, JsonValue]]:
     model, parameters = resolve_call_settings(run_context.config, pass_definition)
+    effective_target = pass_definition.target
     return (
         cache_key(
             text,
@@ -297,10 +363,8 @@ def pass_cache_key(
             pass_salt(
                 pass_definition,
                 glossary,
-                effective_language=effective_target_language(
-                    run_context.target_language, pass_definition.target_language
-                ),
-                source_language=run_context.source_language,
+                effective_language=effective_target,
+                source_language=run_context.source,
             ),
             overrides=parameters,
         ),
@@ -325,6 +389,7 @@ def run_analysis_once(
             analyze_document, run_context, pass_definition, glossary, full_text, usage
         ),
         hit_log=verbose_log(run_context, pass_cache_hit_message(pass_definition.name)),
+        parse=parse_validated_translation(usage),
     )
 
 
@@ -349,7 +414,8 @@ def finish_pass_stage(
     next_state: State,
     started_at: float,
     source_paragraphs: tuple[str, ...],
-    retry_same_mode: PassRetry | None = None,
+    retry_same_mode: PassRetry,
+    retry_attempt: int,
 ) -> IO[StateResult]:
     def after_stage(ended_at: float) -> IO[StateResult]:
         def concluded(_: None) -> IO[StateResult]:
@@ -359,6 +425,7 @@ def finish_pass_stage(
                 next_state,
                 source_paragraphs,
                 retry_same_mode,
+                retry_attempt,
             )
 
         return io_bind(
@@ -413,7 +480,8 @@ def retranslate_state(
     pass_definition: PassDefinition,
     state: State,
     source_paragraphs: tuple[str, ...],
-    retry_same_mode: PassRetry | None,
+    retry_same_mode: PassRetry,
+    retry_attempt: int,
 ) -> IO[StateResult]:
     def after_retranslation(
         result: Result[Translated, TranslationError],
@@ -428,8 +496,7 @@ def retranslate_state(
                 state,
                 result.value.text,
                 result.value.usage,
-                result.value.validated,
-                result.value.problem,
+                result.value.verdict,
             ),
             source_paragraphs,
         )
@@ -443,6 +510,7 @@ def retranslate_state(
                 source_paragraphs,
                 retranslation_started,
                 retry_same_mode,
+                retry_attempt,
             ),
             after_retranslation,
         )
@@ -455,7 +523,8 @@ def conclude_state(
     pass_definition: PassDefinition,
     state: State,
     source_paragraphs: tuple[str, ...],
-    retry_same_mode: PassRetry | None = None,
+    retry_same_mode: PassRetry,
+    retry_attempt: int,
 ) -> IO[StateResult]:
     match pass_definition.mode:
         case "analysis" | "update_glossary":
@@ -469,6 +538,7 @@ def conclude_state(
                     state,
                     source_paragraphs,
                     retry_same_mode,
+                    retry_attempt,
                 )
 
             return enforce_ascii_state(
@@ -477,12 +547,26 @@ def conclude_state(
 
 
 @final
+@dataclass(frozen=True, slots=True)
+class ParagraphCountsMatch:
+    flagged: tuple[int, ...]
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class ParagraphCountsMismatch:
+    pass
+
+
+type ParagraphCounts = ParagraphCountsMatch | ParagraphCountsMismatch
+
+
+@final
 @dataclass(frozen=True, kw_only=True, slots=True)
 class RetranslationCheck:
-    has_matching_paragraph_count: bool
+    counts: ParagraphCounts
     work_paragraphs: tuple[str, ...]
     separators: tuple[str, ...]
-    flagged: tuple[int, ...]
     target_language: str
     target_scripts: tuple[str, ...]
     source_script_display: str
@@ -494,6 +578,7 @@ class RetranslationCheck:
 class RetranslationRun:
     environment: CallEnvironment
     check: RetranslationCheck
+    flagged: tuple[int, ...]
     source_paragraphs: tuple[str, ...]
     calls: tuple[UnitCall, ...]
     usage: Usage
@@ -502,10 +587,41 @@ class RetranslationRun:
 
 @final
 @dataclass(frozen=True, kw_only=True, slots=True)
+class MissingUnitCall:
+    index: int
+
+
+def unit_call_at(
+    calls_by_index: Mapping[int, UnitCall], index: int
+) -> Result[UnitCall, MissingUnitCall]:
+    if index in calls_by_index:
+        return Ok(calls_by_index[index])
+
+    return Err(MissingUnitCall(index=index))
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class NoBestEffortRetention:
+    pass
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class BestEffortRetention:
+    index: int
+    body: str
+
+
+type BestEffortRetentionState = NoBestEffortRetention | BestEffortRetention
+
+
+@final
+@dataclass(frozen=True, kw_only=True, slots=True)
 class RetranslationEvaluation:
     outcome: Result[Translated, TranslationError]
     target_script_kept: tuple[tuple[int, str], ...]
-    best_effort_kept: tuple[int, str] | None
+    best_effort_kept: BestEffortRetentionState
 
 
 def untranslated_paragraph_indices(
@@ -530,35 +646,79 @@ def retranslation_check(
     source_paragraphs: tuple[str, ...],
 ) -> RetranslationCheck:
     work_paragraphs, separators = split_paragraphs(text)
-    target_language = effective_target_language(
-        run_context.target_language, pass_definition.target_language
-    )
-    target_scripts = expected_target_scripts(target_language)
-    source_script_name = source_script(source_paragraphs)
-    has_matching_paragraph_count = len(work_paragraphs) == len(source_paragraphs)
+    target_language = pass_definition.target
+    target_scripts = target_language_scripts(target_language)
+    detected_source_script = source_script(source_paragraphs)
+    source_script_display: str
+    match detected_source_script:
+        case KnownScript(code=source_script_code):
+            source_script_display = script_description(source_script_code)
+
+        case UnknownScript():
+            source_script_display = "unknown"
+
+        case _:
+            assert_never(detected_source_script)
+
     return RetranslationCheck(
-        has_matching_paragraph_count=has_matching_paragraph_count,
+        counts=(
+            ParagraphCountsMatch(
+                flagged=untranslated_paragraph_indices(
+                    source_paragraphs,
+                    work_paragraphs,
+                    target_scripts,
+                    run_context.settings.ascii_character_map,
+                )
+            )
+            if len(work_paragraphs) == len(source_paragraphs)
+            else ParagraphCountsMismatch()
+        ),
         work_paragraphs=work_paragraphs,
         separators=separators,
-        flagged=(
-            untranslated_paragraph_indices(
-                source_paragraphs,
-                work_paragraphs,
-                target_scripts,
-                run_context.settings.ascii_character_map,
-            )
-            if has_matching_paragraph_count
-            else ()
-        ),
-        target_language=target_language,
+        target_language=target_language.text,
         target_scripts=target_scripts,
-        source_script_display=(
-            script_description(source_script_name) if source_script_name else ""
-        ),
+        source_script_display=source_script_display,
         target_scripts_display=(
             scripts_description(target_scripts) if target_scripts else ""
         ),
     )
+
+
+def classify_retranslation_reply(
+    source_paragraph: str,
+    reply: str,
+    target_scripts: tuple[str, ...],
+    character_map: Mapping[str, str],
+) -> RetranslationVerdict:
+    if not untranslated_paragraph(
+        source_paragraph, reply, target_scripts, character_map
+    ):
+        return TranslatedReply(reply)
+
+    if paragraph_is_in_target_script(reply, target_scripts):
+        return KeptInTargetScript(reply)
+
+    return UnresolvedReply()
+
+
+def retranslation_reply_text(verdict: RetranslationVerdict) -> str:
+    match verdict:
+        case TranslatedReply(text=text) | KeptInTargetScript(text=text):
+            return text
+
+        case UnresolvedReply():
+            return ""
+
+
+def retranslation_from_cache_result(
+    cache_result: Result[RetranslationVerdict, CacheMiss],
+) -> RetranslationVerdict:
+    match cache_result:
+        case Ok(verdict):
+            return verdict
+
+        case _:
+            return UNRESOLVED_REPLY
 
 
 def retranslation_cacheable(
@@ -566,62 +726,48 @@ def retranslation_cacheable(
     source_paragraphs: tuple[str, ...],
     character_map: Mapping[str, str],
     index: int,
-) -> Callable[[str], bool]:
-    def cacheable(text: str) -> bool:
-        translated = not untranslated_paragraph(
+) -> Callable[[str], Result[RetranslationVerdict, CacheMiss]]:
+    def cacheable(text: str) -> Result[RetranslationVerdict, CacheMiss]:
+        match classify_retranslation_reply(
             source_paragraphs[index], text, check.target_scripts, character_map
-        )
-        return translated or paragraph_is_in_target_script(text, check.target_scripts)
+        ):
+            case TranslatedReply() | KeptInTargetScript() as verdict:
+                return Ok(verdict)
+
+            case UnresolvedReply():
+                return Err(CacheMiss())
 
     return cacheable
-
-
-def remaining_untranslated_paragraphs(
-    run_context: Context,
-    check: RetranslationCheck,
-    source_paragraphs: tuple[str, ...],
-    texts: tuple[str, ...],
-) -> tuple[tuple[int, str], ...]:
-    bodies = tuple(
-        (
-            index,
-            texts[index].removesuffix(separator_at(check.separators, index)),
-        )
-        for index in check.flagged
-    )
-    return tuple(
-        (index, body)
-        for index, body in bodies
-        if untranslated_paragraph(
-            source_paragraphs[index],
-            body,
-            check.target_scripts,
-            run_context.settings.ascii_character_map,
-        )
-    )
 
 
 def evaluate_retranslation(
     run_context: Context,
     pass_definition: PassDefinition,
     check: RetranslationCheck,
-    source_paragraphs: tuple[str, ...],
+    flagged: tuple[int, ...],
     units: tuple[UnitResult, ...],
     usage: Usage,
 ) -> RetranslationEvaluation:
     texts = tuple(unit.text for unit in units)
-    untranslated = remaining_untranslated_paragraphs(
-        run_context, check, source_paragraphs, texts
-    )
+
+    def body_without_separator(index: int) -> tuple[int, str]:
+        return index, texts[index].removesuffix(separator_at(check.separators, index))
+
+    def target_script_body(index: int) -> tuple[tuple[int, str], ...]:
+        match units[index].retranslation:
+            case KeptInTargetScript(text=text):
+                return ((index, text),)
+
+            case _:
+                return ()
+
     target_script_kept = tuple(
-        (index, body)
-        for index, body in untranslated
-        if paragraph_is_in_target_script(body, check.target_scripts)
+        body for index in flagged for body in target_script_body(index)
     )
     unresolved = tuple(
-        (index, body)
-        for index, body in untranslated
-        if not paragraph_is_in_target_script(body, check.target_scripts)
+        body_without_separator(index)
+        for index in flagged
+        if isinstance(units[index].retranslation, UnresolvedReply)
     )
     total_usage = reduce(usage_add, (unit.usage for unit in units), usage)
     joined_text = "".join(texts)
@@ -631,14 +777,14 @@ def evaluate_retranslation(
         return RetranslationEvaluation(
             outcome=fail_untranslated(pass_definition.name, index, excerpt(body)),
             target_script_kept=target_script_kept,
-            best_effort_kept=None,
+            best_effort_kept=NoBestEffortRetention(),
         )
 
     if not unresolved:
         return RetranslationEvaluation(
             outcome=Ok(Translated(joined_text, total_usage)),
             target_script_kept=target_script_kept,
-            best_effort_kept=None,
+            best_effort_kept=NoBestEffortRetention(),
         )
 
     index, body = unresolved[0]
@@ -647,12 +793,11 @@ def evaluate_retranslation(
             Translated(
                 joined_text,
                 total_usage,
-                False,
-                untranslated_problem(index, excerpt(body)),
+                UnvalidatedOutput(untranslated_problem(index, excerpt(body))),
             )
         ),
         target_script_kept=target_script_kept,
-        best_effort_kept=(index, body),
+        best_effort_kept=BestEffortRetention(index, body),
     )
 
 
@@ -681,10 +826,10 @@ def announce_retranslation_evaluation(
 
     def announce_kept(_: None) -> IO[None]:
         match evaluation.best_effort_kept:
-            case None:
+            case NoBestEffortRetention():
                 return io_pure(None)
 
-            case (index, body):
+            case BestEffortRetention(index=index, body=body):
                 return run_context.console.log(
                     untranslated_kept_message(
                         pass_definition.name,
@@ -701,12 +846,12 @@ def combine_retranslated_units(
     run_context: Context,
     pass_definition: PassDefinition,
     check: RetranslationCheck,
-    source_paragraphs: tuple[str, ...],
+    flagged: tuple[int, ...],
     units: tuple[UnitResult, ...],
     usage: Usage,
 ) -> IO[Result[Translated, TranslationError]]:
     evaluation = evaluate_retranslation(
-        run_context, pass_definition, check, source_paragraphs, units, usage
+        run_context, pass_definition, check, flagged, units, usage
     )
     return io_and_then(
         announce_retranslation_evaluation(
@@ -726,40 +871,46 @@ def retranslate_indexed_paragraph(
 ) -> IO[Result[UnitResult, TranslationError]]:
     index, paragraph = indexed
     check = run.check
-    call = calls_by_index.get(index)
-    if call is None:
-        return io_result(
-            Ok(
-                UnitResult(
-                    text=paragraph + separator_at(check.separators, index),
-                    validated=True,
-                    usage=Usage(),
-                    problem=None,
+    match unit_call_at(calls_by_index, index):
+        case Ok(call):
+            return io_and_then(
+                verbose_log(
+                    run.environment.run_context,
+                    retranslate_unit_message(
+                        run.environment.pass_definition.name,
+                        call.index + 1,
+                        call.total,
+                    ),
+                ),
+                run_single_call(
+                    run.environment,
+                    call,
+                    run.usage,
+                    retranslation_cacheable(
+                        check,
+                        run.source_paragraphs,
+                        run.environment.run_context.settings.ascii_character_map,
+                        index,
+                    ),
+                ),
+            )
+
+        case Err(_):
+            return io_result(
+                Ok(
+                    UnitResult(
+                        text=paragraph + separator_at(check.separators, index),
+                        verdict=VALIDATED_OUTPUT,
+                        usage=Usage(),
+                        retranslation=classify_retranslation_reply(
+                            run.source_paragraphs[index],
+                            paragraph,
+                            check.target_scripts,
+                            run.environment.run_context.settings.ascii_character_map,
+                        ),
+                    )
                 )
             )
-        )
-
-    return io_and_then(
-        verbose_log(
-            run.environment.run_context,
-            retranslate_unit_message(
-                run.environment.pass_definition.name,
-                call.index + 1,
-                call.total,
-            ),
-        ),
-        run_single_call(
-            run.environment,
-            call,
-            run.usage,
-            retranslation_cacheable(
-                check,
-                run.source_paragraphs,
-                run.environment.run_context.settings.ascii_character_map,
-                index,
-            ),
-        ),
-    )
 
 
 def conclude_retranslation(
@@ -797,12 +948,12 @@ def run_retranslation(
             run_context,
             pass_definition,
             run.check,
-            run.source_paragraphs,
+            run.flagged,
             units,
             run.usage,
         )
 
-    calls_by_index = dict(zip(run.check.flagged, run.calls, strict=True))
+    calls_by_index = dict(zip(run.flagged, run.calls, strict=True))
 
     def concluded(
         result: Result[Translated, TranslationError],
@@ -825,6 +976,7 @@ def retranslation_majority_retry(
     run_context: Context,
     pass_definition: PassDefinition,
     check: RetranslationCheck,
+    flagged: tuple[int, ...],
     usage: Usage,
     retry_same_mode: PassRetry,
 ) -> IO[Result[Translated, TranslationError]]:
@@ -839,8 +991,7 @@ def retranslation_majority_retry(
                 Translated(
                     outcome.value.text,
                     outcome.value.usage,
-                    outcome.value.validated,
-                    outcome.value.problem,
+                    outcome.value.verdict,
                 )
             )
 
@@ -850,7 +1001,7 @@ def retranslation_majority_retry(
         run_context.console.log(
             retranslate_majority_message(
                 pass_definition.name,
-                len(check.flagged),
+                len(flagged),
                 len(check.work_paragraphs),
             )
         ),
@@ -864,7 +1015,8 @@ def retranslate_untranslated(
     state: State,
     source_paragraphs: tuple[str, ...],
     started_at: float,
-    retry_same_mode: PassRetry | None = None,
+    retry_same_mode: PassRetry,
+    retry_attempt: int,
 ) -> IO[Result[Translated, TranslationError]]:
     text = state.text
     analysis = state.analysis
@@ -872,69 +1024,77 @@ def retranslate_untranslated(
     glossary = state.glossary
     check = retranslation_check(run_context, pass_definition, text, source_paragraphs)
 
-    if not check.has_matching_paragraph_count:
-        return io_and_then(
-            verbose_log(
-                run_context,
-                retranslate_skipped_message(
-                    pass_definition.name,
-                    len(check.work_paragraphs),
-                    len(source_paragraphs),
-                ),
-            ),
-            io_result(Ok(Translated(text, usage))),
-        )
+    def retranslate_flagged(
+        flagged: tuple[int, ...],
+    ) -> IO[Result[Translated, TranslationError]]:
+        if not flagged:
+            return io_result(Ok(Translated(text, usage)))
 
-    if not check.flagged:
-        return io_result(Ok(Translated(text, usage)))
-
-    if retry_same_mode is not None and untranslated_majority(
-        len(check.flagged), len(check.work_paragraphs)
-    ):
-        return retranslation_majority_retry(
-            run_context, pass_definition, check, usage, retry_same_mode
-        )
-
-    run = RetranslationRun(
-        environment=CallEnvironment(
-            run_context=run_context,
-            pass_definition=pass_definition,
-            glossary=glossary,
-        ),
-        check=check,
-        source_paragraphs=source_paragraphs,
-        calls=plan_retranslation_calls(
-            run_context,
-            pass_definition,
-            source_paragraphs,
-            check.work_paragraphs,
-            check.flagged,
-            check.separators,
-            analysis,
-            glossary,
-        ),
-        usage=usage,
-        started_at=started_at,
-    )
-    return io_and_then(
-        run_context.console.log(
-            retranslate_information_message(
-                pass_definition.name,
-                len(check.flagged),
-                len(check.work_paragraphs),
+        if retry_attempt == 0 and untranslated_majority(
+            len(flagged), len(check.work_paragraphs)
+        ):
+            return retranslation_majority_retry(
+                run_context, pass_definition, check, flagged, usage, retry_same_mode
             )
-        ),
-        io_and_then(
+
+        run = RetranslationRun(
+            environment=CallEnvironment(
+                run_context=run_context,
+                pass_definition=pass_definition,
+                glossary=glossary,
+            ),
+            check=check,
+            flagged=flagged,
+            source_paragraphs=source_paragraphs,
+            calls=plan_retranslation_calls(
+                run_context,
+                pass_definition,
+                source_paragraphs,
+                check.work_paragraphs,
+                flagged,
+                check.separators,
+                analysis,
+                glossary,
+            ),
+            usage=usage,
+            started_at=started_at,
+        )
+        return io_and_then(
             run_context.console.log(
-                retranslation_check_message(
-                    check.target_language,
-                    check.source_script_display,
-                    check.target_scripts_display,
+                retranslate_information_message(
+                    pass_definition.name,
+                    len(flagged),
+                    len(check.work_paragraphs),
                 )
             ),
-            run_retranslation(run),
-        ),
-    )
+            io_and_then(
+                run_context.console.log(
+                    retranslation_check_message(
+                        check.target_language,
+                        check.source_script_display,
+                        check.target_scripts_display,
+                    )
+                ),
+                run_retranslation(run),
+            ),
+        )
+
+    match check.counts:
+        case ParagraphCountsMismatch():
+            return io_and_then(
+                verbose_log(
+                    run_context,
+                    retranslate_skipped_message(
+                        pass_definition.name,
+                        len(check.work_paragraphs),
+                        len(source_paragraphs),
+                    ),
+                ),
+                io_result(Ok(Translated(text, usage))),
+            )
+
+        case ParagraphCountsMatch(flagged=flagged):
+            return retranslate_flagged(flagged)
 
 
 def run_analysis_pass(
@@ -963,6 +1123,8 @@ def run_analysis_pass(
             ),
             started_at,
             execution.source_paragraphs,
+            same_mode_retry(execution, state, 1),
+            0,
         )
 
     return io_and_then(
@@ -981,39 +1143,102 @@ def run_analysis_pass(
     )
 
 
+@final
+@dataclass(frozen=True, kw_only=True, slots=True)
+class ParsedGlossaryReply:
+    text: str
+    entries: tuple[GlossaryEntry, ...]
+    usage: Usage
+
+
+def translated_to_glossary_reply(
+    update_path: str,
+    translated: Translated,
+) -> Result[ParsedGlossaryReply, TranslationError]:
+    match parse_model_glossary_reply(translated.text, update_path):
+        case Ok(entries):
+            return Ok(
+                ParsedGlossaryReply(
+                    text=translated.text,
+                    entries=entries,
+                    usage=translated.usage,
+                )
+            )
+
+        case Err(error):
+            return Err(error)
+
+
 def run_update_glossary_once(
     run_context: Context,
     pass_definition: PassDefinition,
     target_language: str,
     state: State,
-) -> IO[Result[Translated, TranslationError]]:
+    update_path: str,
+) -> IO[Result[ParsedGlossaryReply, TranslationError]]:
     key, model, parameters = pass_cache_key(run_context, pass_definition, state.text)
 
-    def reply_is_parseable_glossary(reply_text: str) -> bool:
-        return isinstance(
-            parse_model_glossary_reply(
-                reply_text, run_context.glossary_update_path or "glossary"
+    def storable_reply_text(reply: ParsedGlossaryReply) -> Result[str, CacheMiss]:
+        return Ok(reply.text)
+
+    def compute() -> IO[Result[ParsedGlossaryReply, TranslationError]]:
+        return io_map(
+            chat(
+                run_context,
+                pass_definition.instruction,
+                extraction_user_message(target_language, state.text),
+                model,
+                parameters,
+                state.usage,
+                response_format=glossary_response_format(
+                    run_context.no_structured_output
+                ),
             ),
-            Ok,
+            lambda reply: result_bind(
+                reply, partial(translated_to_glossary_reply, update_path)
+            ),
         )
 
-    return cached_translation(
-        run_context,
-        key,
-        state.usage,
-        compute=partial(
-            chat,
-            run_context,
-            run_context.settings.glossary_extraction_instruction,
-            extraction_user_message(target_language, state.text),
-            model,
-            parameters,
-            state.usage,
-            response_format=glossary_response_format(run_context.no_structured_output),
-        ),
-        hit_log=verbose_log(run_context, pass_cache_hit_message(pass_definition.name)),
-        acceptable=reply_is_parseable_glossary,
-    )
+    def compute_and_store() -> IO[Result[ParsedGlossaryReply, TranslationError]]:
+        return io_bind(
+            compute(),
+            partial(store_result, run_context, key, storable_text=storable_reply_text),
+        )
+
+    def use_cached_text(
+        cached: Result[str, CacheMiss],
+    ) -> IO[Result[ParsedGlossaryReply, TranslationError]]:
+        match cached:
+            case Err(_):
+                return compute_and_store()
+
+            case Ok(text):
+                match translated_to_glossary_reply(
+                    update_path, Translated(text, state.usage)
+                ):
+                    case Ok(reply):
+                        return io_and_then(
+                            verbose_log(
+                                run_context,
+                                pass_cache_hit_message(pass_definition.name),
+                            ),
+                            io_result(Ok(reply)),
+                        )
+
+                    case Err(error):
+                        # A corrupt cached reply is not a clean cache miss: say
+                        # so in the verbose log, then recompute as a miss would.
+                        return io_and_then(
+                            verbose_log(
+                                run_context,
+                                f"l2l: cached glossary reply for pass "
+                                f"[{pass_definition.name}] did not parse, "
+                                f"recomputing: {describe(error)}",
+                            ),
+                            compute_and_store(),
+                        )
+
+    return io_bind(cache_lookup(run_context, key, parse_raw_text), use_cached_text)
 
 
 def apply_glossary_update(
@@ -1021,7 +1246,7 @@ def apply_glossary_update(
     state: State,
     started_at: float,
     update_path: str,
-    reply_result: Result[Translated, TranslationError],
+    reply_result: Result[ParsedGlossaryReply, TranslationError],
 ) -> IO[StateResult]:
     run_context = execution.run_context
     pass_definition = execution.pass_definition
@@ -1029,12 +1254,8 @@ def apply_glossary_update(
         return io_result(fail_pass(pass_definition.name, reply_result.error))
 
     reply = reply_result.value
-    reply_entries = parse_model_glossary_reply(reply.text, update_path)
-    if isinstance(reply_entries, Err):
-        return io_result(fail_pass(pass_definition.name, reply_entries.error))
-
     merged = integrate_glossary_reply(
-        state.glossary, reply_entries.value, pass_definition.include_types
+        state.glossary, reply.entries, pass_definition.include_types
     )
 
     def after_write(written: Result[None, TranslationError]) -> IO[StateResult]:
@@ -1052,6 +1273,8 @@ def apply_glossary_update(
             ),
             started_at,
             execution.source_paragraphs,
+            same_mode_retry(execution, state, 1),
+            0,
         )
 
     return io_bind(
@@ -1064,27 +1287,14 @@ def run_update_glossary_pass(
     execution: PassExecution,
     state: State,
     started_at: float,
+    update_path: str,
 ) -> IO[StateResult]:
     run_context = execution.run_context
     pass_definition = execution.pass_definition
-    update_path = run_context.glossary_update_path
-    if update_path is None:
-        return io_result(
-            fail_pass(
-                pass_definition.name,
-                fail_config(
-                    "an update_glossary pass requires at least one --glossary "
-                    "file on the command line"
-                ).error,
-            )
-        )
-
-    target_language = effective_target_language(
-        run_context.target_language, pass_definition.target_language
-    )
+    target_language = pass_definition.target.text
 
     def updated(
-        reply: Result[Translated, TranslationError],
+        reply: Result[ParsedGlossaryReply, TranslationError],
     ) -> IO[StateResult]:
         return apply_glossary_update(execution, state, started_at, update_path, reply)
 
@@ -1100,15 +1310,11 @@ def run_update_glossary_pass(
         ),
         io_bind(
             run_update_glossary_once(
-                run_context, pass_definition, target_language, state
+                run_context, pass_definition, target_language, state, update_path
             ),
             updated,
         ),
     )
-
-
-def translated_from_unit(unit: UnitResult) -> Translated:
-    return Translated(unit.text, unit.usage, unit.validated, unit.problem)
 
 
 def unit_result_from_repair(
@@ -1117,9 +1323,8 @@ def unit_result_from_repair(
     def unit_result(repaired: RepairOutcome) -> UnitResult:
         return UnitResult(
             text=repaired.text,
-            validated=repaired.validated,
+            verdict=repaired.verdict,
             usage=repaired.usage,
-            problem=repaired.problem,
         )
 
     return result_map(outcome, unit_result)
@@ -1132,13 +1337,22 @@ def run_unit(
 ) -> IO[Result[UnitResult, TranslationError]]:
     run_context = environment.run_context
     pass_definition = environment.pass_definition
-    target_language = effective_target_language(
-        run_context.target_language, pass_definition.target_language
-    )
-    target_scripts = expected_target_scripts(target_language)
+    target_language = pass_definition.target
+    target_scripts = target_language_scripts(target_language)
+    unit_texts: tuple[str, ...]
+    match call.draft:
+        case DraftText(text=work_text):
+            unit_texts = (call.source_chunk, work_text)
+
+        case NoDraft():
+            unit_texts = (call.source_chunk,)
+
+        case _:
+            assert_never(call.draft)
+
     unit_glossary_entries = select_glossary_entries_for_texts(
         environment.glossary,
-        (call.source_chunk, call.work_chunk),
+        unit_texts,
     )
 
     def substituted(text: str) -> str:
@@ -1148,36 +1362,49 @@ def run_unit(
         return substitute_glossary_terms(unit_glossary_entries, text)
 
     substituted_source_chunk = substituted(call.source_chunk)
-    substituted_work_chunk = substituted(call.work_chunk)
+    substituted_draft: Draft
+    match call.draft:
+        case DraftText(text=work_text):
+            substituted_draft = DraftText(substituted(work_text))
+
+        case NoDraft():
+            substituted_draft = NoDraft()
+
+        case _:
+            assert_never(call.draft)
+
     substituted_context = tuple(substituted(paragraph) for paragraph in call.context)
 
-    def validate(output: str) -> Maybe[str]:
-        return maybe_or(
-            unit_output_problem(
-                call.source_chunk,
-                output,
-                run_context.settings,
-                pass_definition.unit_paragraph_tolerance,
-                pass_definition.output.maximum_characters,
-            ),
-            maybe_or(
-                glossary_term_problem(output, unit_glossary_entries),
-                maybe_or(
-                    target_script_problem(output, target_language, target_scripts),
+    def validate(output: str) -> OutputVerdict:
+        return next(
+            (
+                verdict
+                for verdict in (
+                    unit_output_problem(
+                        call.source_chunk,
+                        output,
+                        run_context.settings,
+                        pass_definition.paragraph_tolerance,
+                        pass_definition.output.maximum_characters,
+                    ),
+                    glossary_term_problem(output, unit_glossary_entries),
+                    target_script_problem(output, target_language.text, target_scripts),
                     script_mismatch_problem(
                         call.source_chunk,
-                        call.work_chunk,
+                        call.draft,
                         output,
-                        run_context.source_language,
+                        run_context.source,
                     ),
-                ),
+                )
+                if isinstance(verdict, UnvalidatedOutput)
             ),
+            VALIDATED_OUTPUT,
         )
 
     def build_retry_user(bad_output: str, problem: str) -> str:
         return build_unit_retry_user(
             substituted_source_chunk,
-            substituted_work_chunk,
+            substituted_draft,
             substituted_context,
             bad_output,
             problem,
@@ -1215,16 +1442,16 @@ def run_unit(
             call.model,
             call.parameters,
             instruction_with_glossary(
-                instruction_with_languages(
+                instruction_with_parsed_languages(
                     pass_definition.instruction,
-                    run_context.source_language,
+                    run_context.source,
                     target_language,
                 ),
                 unit_glossary_entries,
             ),
             build_pass_user(
                 substituted_source_chunk,
-                substituted_work_chunk,
+                substituted_draft,
                 call.analysis,
                 substituted_context,
             ),
@@ -1240,11 +1467,37 @@ def run_unit(
     )
 
 
+def translated_reply(text: str) -> Result[RetranslationVerdict, CacheMiss]:
+    return Ok(TranslatedReply(text))
+
+
+def stored_verdict_translated(verdict: RetranslationVerdict) -> Translated:
+    # only the text is consumed downstream; usage and verdict live on the
+    # UnitResult that carries the stored verdict
+    return Translated(retranslation_reply_text(verdict), Usage(), VALIDATED_OUTPUT)
+
+
+def unit_storable_text(
+    parse_cached: Callable[[str], Result[RetranslationVerdict, CacheMiss]],
+) -> Callable[[UnitResult], Result[str, CacheMiss]]:
+    def cached_translated(text: str) -> Result[Translated, CacheMiss]:
+        return result_map(parse_cached(text), stored_verdict_translated)
+
+    def storable_text(unit: UnitResult) -> Result[str, CacheMiss]:
+        return storable_translated_text(cached_translated)(
+            Translated(unit.text, unit.usage, unit.verdict)
+        )
+
+    return storable_text
+
+
 def run_single_call(
     environment: CallEnvironment,
     call: UnitCall,
     usage: Usage,
-    cacheable: Callable[[str], bool] = always_acceptable,
+    parse_cached: Callable[
+        [str], Result[RetranslationVerdict, CacheMiss]
+    ] = translated_reply,
 ) -> IO[Result[UnitResult, TranslationError]]:
     run_context = environment.run_context
     pass_definition = environment.pass_definition
@@ -1256,12 +1509,13 @@ def run_single_call(
             return io_result(fail_unit(pass_definition.name, call.index, result.error))
 
         outcome = result.value
+        stored_verdict = retranslation_from_cache_result(parse_cached(outcome.text))
         stored = io_and_then(
-            store_translation(
+            store_result(
                 run_context,
                 call.key,
-                result_map(result, translated_from_unit),
-                cacheable,
+                result,
+                unit_storable_text(parse_cached),
             ),
             verbose_log(
                 run_context,
@@ -1274,60 +1528,61 @@ def run_single_call(
                 Ok(
                     UnitResult(
                         text=outcome.text + call.trailing_separator,
-                        validated=outcome.validated,
+                        verdict=outcome.verdict,
                         usage=Usage(*usage_delta(usage, outcome.usage)),
-                        problem=outcome.problem,
+                        retranslation=stored_verdict,
                     )
                 )
             ),
         )
 
-    def continue_after_cache_lookup(
-        cached: Maybe[str],
-    ) -> IO[Result[UnitResult, TranslationError]]:
-        if isinstance(cached, Just):
-            return io_and_then(
-                verbose_log(
-                    run_context,
-                    unit_cache_hit_message(
-                        pass_definition.name, call.index + 1, call.total
-                    ),
-                ),
-                io_result(
-                    Ok(
-                        UnitResult(
-                            text=cached.value + call.trailing_separator,
-                            validated=True,
-                            usage=Usage(),
-                            problem=None,
-                        )
-                    )
-                ),
-            )
+    def parsed_cached_text(text: str) -> Result[RetranslationVerdict, CacheMiss]:
+        return result_bind(parse_non_empty_text(text), parse_cached)
 
-        return io_bind(run_unit(environment, call, usage), store_unit_result)
+    def continue_after_cache_lookup(
+        cached: Result[RetranslationVerdict, CacheMiss],
+    ) -> IO[Result[UnitResult, TranslationError]]:
+        match cached:
+            case Ok(verdict):
+                return io_and_then(
+                    verbose_log(
+                        run_context,
+                        unit_cache_hit_message(
+                            pass_definition.name, call.index + 1, call.total
+                        ),
+                    ),
+                    io_result(
+                        Ok(
+                            UnitResult(
+                                text=retranslation_reply_text(verdict)
+                                + call.trailing_separator,
+                                verdict=VALIDATED_OUTPUT,
+                                usage=Usage(),
+                                retranslation=verdict,
+                            )
+                        )
+                    ),
+                )
+
+            case _:
+                return io_bind(run_unit(environment, call, usage), store_unit_result)
 
     return io_bind(
-        cache_lookup(run_context, call.key, acceptable=non_empty),
+        cache_lookup(run_context, call.key, parse=parsed_cached_text),
         continue_after_cache_lookup,
     )
 
 
 def state_after_units(state: State, units: tuple[UnitResult, ...]) -> State:
-    first_problem = next(
-        (
-            unit.problem
-            for unit in units
-            if not unit.validated and unit.problem is not None
-        ),
-        None,
+    first_unvalidated = next(
+        (unit.verdict for unit in units if isinstance(unit.verdict, UnvalidatedOutput)),
+        VALIDATED_OUTPUT,
     )
     return state_with_output(
         state,
         ensure_blank_line_separators("".join(unit.text for unit in units)),
         reduce(usage_add, (unit.usage for unit in units), state.usage),
-        all(unit.validated for unit in units),
-        first_problem,
+        first_unvalidated,
     )
 
 
@@ -1390,7 +1645,7 @@ def run_units(
     work_groups: tuple[tuple[str, ...], ...],
     plan: tuple[tuple[str, ...], ...],
     trailing_separators: tuple[str, ...],
-    analysis: str | None,
+    analysis: str,
     usage: Usage,
     retry_attempt: int = 0,
     earlier_pass_modes: PassModeSet = EMPTY_PASS_MODE_SET,
@@ -1409,55 +1664,58 @@ def run_units(
         earlier_pass_modes,
     )
     total_paragraphs = sum(len(group) for group in work_groups)
-    shown_paragraph_total = (
-        total_paragraphs if pass_definition.paragraphs_per_call > 0 else 0
-    )
+    match pass_definition.paragraph_grouping:
+        case ParagraphsPerCall():
+            shown_paragraph_total = total_paragraphs
+
+        case TokenBudgetGrouping():
+            shown_paragraph_total = 0
 
     def note_paragraphs_done(done: int) -> IO[None]:
         return run_context.console.paragraph_progress(done, shown_paragraph_total)
 
     def run_call(call: UnitCall) -> IO[Result[UnitResult, TranslationError]]:
-        if not call.source_chunk:
-            return io_and_then(
-                verbose_log(
-                    run_context,
-                    unit_no_source_message(
-                        pass_definition.name, call.index + 1, call.total
+        match call.source:
+            case MissingSource(passthrough=text):
+                return io_and_then(
+                    verbose_log(
+                        run_context,
+                        unit_no_source_message(
+                            pass_definition.name, call.index + 1, call.total
+                        ),
                     ),
-                ),
-                io_result(
-                    Ok(
-                        UnitResult(
-                            text=call.work_chunk + call.trailing_separator,
-                            validated=True,
-                            usage=Usage(),
-                            problem=None,
+                    io_result(
+                        Ok(
+                            UnitResult(
+                                text=text + call.trailing_separator,
+                                verdict=VALIDATED_OUTPUT,
+                                usage=Usage(),
+                            )
                         )
-                    )
-                ),
-            )
-
-        if not paragraph_is_translatable(call.source_chunk):
-            return io_and_then(
-                verbose_log(
-                    run_context,
-                    unit_passed_through_message(
-                        pass_definition.name, call.index + 1, call.total
                     ),
-                ),
-                io_result(
-                    Ok(
-                        UnitResult(
-                            text=call.source_chunk + call.trailing_separator,
-                            validated=True,
-                            usage=Usage(),
-                            problem=None,
-                        )
-                    )
-                ),
-            )
+                )
 
-        return run_single_call(environment, call, usage)
+            case PassthroughParagraph(passthrough=text):
+                return io_and_then(
+                    verbose_log(
+                        run_context,
+                        unit_passed_through_message(
+                            pass_definition.name, call.index + 1, call.total
+                        ),
+                    ),
+                    io_result(
+                        Ok(
+                            UnitResult(
+                                text=text + call.trailing_separator,
+                                verdict=VALIDATED_OUTPUT,
+                                usage=Usage(),
+                            )
+                        )
+                    ),
+                )
+
+            case TranslatableChunk():
+                return run_single_call(environment, call, usage)
 
     return io_and_then(
         note_paragraphs_done(0),
@@ -1477,7 +1735,7 @@ def unit_plan_for_pass(
 ) -> tuple[tuple[str, ...], ...]:
     return paragraph_groups(
         source_paragraphs,
-        pass_definition.paragraphs_per_call,
+        pass_definition.paragraph_grouping,
         chunk_plan.chunk_budget,
     )
 
@@ -1486,8 +1744,8 @@ def run_text_pass_once(
     execution: PassExecution,
     state: State,
     started_at: float,
-    retry_attempt: int = 0,
-    retry_same_mode: PassRetry | None = None,
+    retry_attempt: int,
+    retry_same_mode: PassRetry,
 ) -> IO[StateResult]:
     run_context = execution.run_context
     pass_definition = execution.pass_definition
@@ -1496,13 +1754,26 @@ def run_text_pass_once(
     )
 
     work_paragraphs, _ = split_paragraphs(state.text)
-    work_groups, warning = resolve_work_groups(
-        pass_definition.paragraphs_per_call,
+    work_group_resolution = resolve_work_groups(
+        pass_definition.paragraph_grouping,
         work_paragraphs,
         plan,
         pass_definition.name,
         execution.chunk_plan.chunk_budget,
     )
+    work_groups: tuple[tuple[str, ...], ...]
+    reported_warning: IO[None]
+    match work_group_resolution:
+        case AlignedWorkGroups(groups=groups):
+            work_groups = groups
+            reported_warning = io_pure(None)
+
+        case RegroupedWorkGroups(groups=groups, warning=warning):
+            work_groups = groups
+            reported_warning = run_context.console.log(warning)
+
+        case _:
+            assert_never(work_group_resolution)
 
     def run_units_after_warning(_: None) -> IO[StateResult]:
         def after_units(
@@ -1519,6 +1790,7 @@ def run_text_pass_once(
                 started_at,
                 execution.source_paragraphs,
                 retry_same_mode,
+                retry_attempt,
             )
 
         environment = CallEnvironment(
@@ -1546,9 +1818,6 @@ def run_text_pass_once(
             ),
         )
 
-    reported_warning: IO[None] = maybe_either(
-        warning, run_context.console.log, partial(io_pure, None)
-    )
     return io_bind(reported_warning, run_units_after_warning)
 
 
@@ -1558,32 +1827,13 @@ def run_pass_attempt(
     started_at: float,
     retry_attempt: int = 0,
 ) -> IO[StateResult]:
-    pass_definition = execution.pass_definition
-    retry: PassRetry | None = None
-    if retry_attempt == 0 and pass_definition.mode in ("translate", "review"):
-        retry_state = state
-
-        def retry_once(accumulated: Usage, retry_started: float) -> IO[StateResult]:
-            return run_pass_attempt(
-                execution,
-                replace(retry_state, usage=accumulated),
-                retry_started,
-                retry_attempt=1,
-            )
-
-        retry = retry_once
-
     return run_text_pass_once(
         execution,
         state,
         started_at,
         retry_attempt,
-        retry,
+        same_mode_retry(execution, state, retry_attempt + 1),
     )
-
-
-def paragraph_count_is_accepted(count: int, source_count: int, tolerance: int) -> bool:
-    return abs(count - source_count) <= tolerance
 
 
 def after_paragraph_retry(
@@ -1596,16 +1846,21 @@ def after_paragraph_retry(
     if isinstance(result, Err):
         return io_result(result)
 
-    count = count_paragraphs(result.value.text)
-    if paragraph_count_is_accepted(count, source_count, tolerance):
-        return io_result(result)
+    match paragraph_count_verdict(
+        count_paragraphs(result.value.text), source_count, tolerance
+    ):
+        case WithinTolerance():
+            return io_result(result)
 
-    return io_and_then(
-        run_context.console.log(
-            paragraph_still_differs_message(pass_definition.name, count, source_count)
-        ),
-        io_result(result),
-    )
+        case OutsideTolerance(count=count):
+            return io_and_then(
+                run_context.console.log(
+                    paragraph_still_differs_message(
+                        pass_definition.name, count, source_count
+                    )
+                ),
+                io_result(result),
+            )
 
 
 def verify_paragraph_count(
@@ -1626,41 +1881,53 @@ def verify_paragraph_count(
     if isinstance(result, Err):
         return io_result(result)
 
-    count = count_paragraphs(result.value.text)
-    if paragraph_count_is_accepted(count, source_count, tolerance):
-        return io_result(result)
+    match paragraph_count_verdict(
+        count_paragraphs(result.value.text), source_count, tolerance
+    ):
+        case WithinTolerance():
+            return io_result(result)
 
-    if pass_definition.paragraphs_per_call == 1:
-        return io_and_then(
-            run_context.console.log(mismatch_message(count, "continuing")),
-            io_result(result),
-        )
+        case OutsideTolerance(count=count):
+            match pass_definition.paragraph_grouping:
+                case ParagraphsPerCall(1):
+                    return io_and_then(
+                        run_context.console.log(mismatch_message(count, "continuing")),
+                        io_result(result),
+                    )
 
-    def retry_at(retry_started: float) -> IO[StateResult]:
-        def after_retried_attempt(retried: StateResult) -> IO[StateResult]:
-            return after_paragraph_retry(
-                run_context, pass_definition, source_count, tolerance, retried
+                case TokenBudgetGrouping() | ParagraphsPerCall():
+                    pass
+
+            def retry_at(retry_started: float) -> IO[StateResult]:
+                def after_retried_attempt(retried: StateResult) -> IO[StateResult]:
+                    return after_paragraph_retry(
+                        run_context, pass_definition, source_count, tolerance, retried
+                    )
+
+                unit_execution = replace(
+                    execution,
+                    pass_definition=replace(
+                        pass_definition,
+                        paragraph_grouping=ParagraphsPerCall(1),
+                    ),
+                )
+                return io_bind(
+                    run_pass_attempt(
+                        unit_execution,
+                        replace(state, usage=result.value.usage),
+                        retry_started,
+                    ),
+                    after_retried_attempt,
+                )
+
+            return io_and_then(
+                run_context.console.log(
+                    mismatch_message(
+                        count, "re-running the pass with one call per paragraph"
+                    )
+                ),
+                io_bind(now(run_context.clock), retry_at),
             )
-
-        unit_execution = replace(
-            execution,
-            pass_definition=replace(pass_definition, paragraphs_per_call=1),
-        )
-        return io_bind(
-            run_pass_attempt(
-                unit_execution,
-                replace(state, usage=result.value.usage),
-                retry_started,
-            ),
-            after_retried_attempt,
-        )
-
-    return io_and_then(
-        run_context.console.log(
-            mismatch_message(count, "re-running the pass with one call per paragraph")
-        ),
-        io_bind(now(run_context.clock), retry_at),
-    )
 
 
 def run_text_pass(
@@ -1668,14 +1935,16 @@ def run_text_pass(
     state: State,
     started_at: float,
 ) -> IO[StateResult]:
-    tolerance = execution.pass_definition.pass_paragraph_tolerance
-    if tolerance is None:
-        return run_pass_attempt(execution, state, started_at)
+    match execution.pass_definition.paragraph_tolerance:
+        case ParagraphToleranceDisabled():
+            return run_pass_attempt(execution, state, started_at)
 
-    def verified(result: StateResult) -> IO[StateResult]:
-        return verify_paragraph_count(execution, state, tolerance, result)
+        case ParagraphToleranceWithin(tolerance):
 
-    return io_bind(run_pass_attempt(execution, state, started_at), verified)
+            def verified(result: StateResult) -> IO[StateResult]:
+                return verify_paragraph_count(execution, state, tolerance, result)
+
+            return io_bind(run_pass_attempt(execution, state, started_at), verified)
 
 
 def run_pass(
@@ -1683,14 +1952,20 @@ def run_pass(
     state: State,
     started_at: float,
 ) -> IO[StateResult]:
-    match execution.pass_definition.mode:
-        case "analysis":
+    pass_definition = execution.pass_definition
+    match pass_definition.operation:
+        case AnalysisOperation():
             return run_analysis_pass(execution, state, started_at)
 
-        case "update_glossary":
-            return run_update_glossary_pass(execution, state, started_at)
+        case UpdateGlossaryOperation(output_path):
+            return run_update_glossary_pass(
+                execution,
+                state,
+                started_at,
+                output_path,
+            )
 
-        case "translate" | "review":
+        case TranslateOperation() | ReviewOperation():
             return run_text_pass(execution, state, started_at)
 
 
@@ -1702,14 +1977,19 @@ def conclude_pass_result(
     if isinstance(result, Err):
         return result
 
-    if result.value.validated or run_context.best_effort:
-        return result
+    match result.value.verdict:
+        case ValidatedOutput():
+            return result
 
-    return fail_invalid_output(
-        pass_definition.name,
-        run_context.settings.unit_fix_attempts,
-        result.value.problem or "the output failed validation",
-    )
+        case UnvalidatedOutput(problem):
+            if run_context.best_effort:
+                return result
+
+            return fail_invalid_output(
+                pass_definition.name,
+                run_context.settings.unit_fix_attempts,
+                problem,
+            )
 
 
 def run_passes(
@@ -1780,7 +2060,9 @@ def run_pipeline(
 
     def conclude(result: StateResult) -> IO[ExitState]:
         if isinstance(result, Err):
-            return io_pure(ExitState(ExitKind.RUNTIME_ERROR, describe(result.error)))
+            return io_pure(
+                ExitState(ExitKind.RUNTIME_ERROR, ExitMessage(describe(result.error)))
+            )
 
         return finish_output(run_context, result.value, started, stdout)
 
@@ -1795,10 +2077,9 @@ def run_pipeline(
             ),
             State(
                 text=text,
-                analysis=None,
+                analysis="",
                 usage=Usage(),
-                validated=True,
-                problem=None,
+                verdict=VALIDATED_OUTPUT,
                 glossary=run_context.glossary_entries,
             ),
         )
@@ -1828,12 +2109,14 @@ def finish_output(
                 return io_pure(
                     ExitState(
                         ExitKind.SUCCESS,
-                        usage_line(
-                            "TOTAL",
-                            elapsed,
-                            state.usage.prompt_tokens,
-                            state.usage.completion_tokens,
-                            state.usage.cost,
+                        ExitMessage(
+                            usage_line(
+                                "TOTAL",
+                                elapsed,
+                                state.usage.prompt_tokens,
+                                state.usage.completion_tokens,
+                                state.usage.cost,
+                            )
                         ),
                     )
                 )

@@ -2,18 +2,28 @@
 
 from __future__ import annotations
 
-from typing import TypeIs
+from dataclasses import dataclass
+from typing import final
 
-lazy from l2l.settings import ParagraphTriState
+from l2l.monads import Err, Ok, Result
+from l2l.settings import ExplicitParagraphCount, ParagraphSetting
 
 
-def is_paragraph_tri_state(value: object) -> TypeIs[ParagraphTriState]:
+@final
+@dataclass(frozen=True, slots=True)
+class ParagraphSettingProblem:
+    value: object
+
+
+def parse_paragraph_setting(
+    value: object,
+) -> Result[ParagraphSetting, ParagraphSettingProblem]:
     match value:
         case bool():
-            return True
+            return Ok(value)
 
-        case int():
-            return value > 0
+        case int() if value > 0:
+            return Ok(ExplicitParagraphCount(value))
 
         case _:
-            return False
+            return Err(ParagraphSettingProblem(value))

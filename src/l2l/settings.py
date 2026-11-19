@@ -4,44 +4,85 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Final, Literal, final
+from typing import Final, Literal, final, override
 lazy from collections.abc import Mapping
 
+from l2l.filtering import FilterSettings
 from l2l.glossary import (
+    ALL_GLOSSARY_TYPES,
     GlossaryEntry,
+    GlossaryTypeSelection,
     entries_to_json_text,
 )
-from l2l.languages import normalized_language_name, normalized_source_language
+from l2l.languages import (
+    NO_LANGUAGE,
+    NoLanguage,
+    SourceLanguage,
+    TargetLanguageVerdict,
+    normalized_language_name,
+    normalized_source_language,
+    source_language_text,
+)
+from l2l.monads import Err, Ok, Result
 from l2l.prompts import (
     ASCII_FIX_INSTRUCTION_TEXT,
+    CUSTOM_PROMPT_SELECTION,
     GLOSSARY_EXTRACTION_INSTRUCTION_TEXT,
+    CharacterLimit,
     OutputPolicy,
-    OutputPolicyPatch,
-    PromptRole,
+    ParagraphTolerance,
+    ParagraphToleranceDisabled,
+    ParagraphToleranceWithin,
     PromptSectionName,
     PromptSectionOrigin,
     PromptSectionOverride,
+    PromptSelection,
     StylePolicy,
-    StylePolicyPatch,
+    UnlimitedCharacters,
 )
 from l2l.text import CACHE_SALT_VERSION
-lazy from l2l.filtering import FilterSettings
 lazy from l2l.json_values import JsonValue
-
-type ParagraphTriState = bool | int
 
 
 @final
 @dataclass(frozen=True, slots=True)
-class Unset:
+class ExplicitParagraphCount:
+    value: int
+
+    # the setup report renders the count itself, not the wrapper
+    @override
+    def __str__(self) -> str:
+        return str(self.value)
+
+
+type ParagraphSetting = bool | ExplicitParagraphCount
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class ExplicitParagraphs:
+    setting: ParagraphSetting
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class InheritedParagraphs:
     pass
 
 
-UNSET: Final = Unset()
+# presence metadata for ensure_paragraphs while configuration layers are
+# being resolved: an omitted option must stay distinguishable from an
+# explicit `false` until the output policy is known
+type ParagraphOption = ExplicitParagraphs | InheritedParagraphs
 
 
-def value_if_set[T](value: T | Unset) -> T | None:
-    return None if isinstance(value, Unset) else value
+def effective_paragraphs(option: ParagraphOption) -> ParagraphSetting:
+    match option:
+        case ExplicitParagraphs(setting):
+            return setting
+
+        case InheritedParagraphs():
+            return False
 
 
 @final
@@ -56,6 +97,36 @@ class Config:
 
 
 type PassMode = Literal["analysis", "translate", "review", "update_glossary"]
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class AnalysisOperation:
+    pass
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class TranslateOperation:
+    pass
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class ReviewOperation:
+    pass
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class UpdateGlossaryOperation:
+    output_path: str
+
+
+type PassOperation = (
+    AnalysisOperation | TranslateOperation | ReviewOperation | UpdateGlossaryOperation
+)
+
 PASS_MODES: Final[tuple[PassMode, ...]] = (
     "analysis",
     "translate",
@@ -64,11 +135,40 @@ PASS_MODES: Final[tuple[PassMode, ...]] = (
 )
 
 
-def parse_pass_mode(value: object) -> PassMode | None:
-    if isinstance(value, str) and value in PASS_MODES:
-        return value
+@final
+@dataclass(frozen=True, slots=True)
+class UnrecognizedPassMode:
+    value: object
 
-    return None
+
+type PassModeProblem = UnrecognizedPassMode
+
+
+def parse_pass_mode(value: object) -> Result[PassMode, PassModeProblem]:
+    if isinstance(value, str) and value in PASS_MODES:
+        return Ok(value)
+
+    return Err(UnrecognizedPassMode(value))
+
+
+DEFAULT_CONCURRENT_CALLS: Final = 1
+DEFAULT_PARAGRAPH_TOLERANCE: Final[ParagraphTolerance] = ParagraphToleranceDisabled()
+APPROXIMATE_PARAGRAPH_TOLERANCE: Final = ParagraphToleranceWithin(1)
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class TokenBudgetGrouping:
+    pass
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class ParagraphsPerCall:
+    count: int
+
+
+type ParagraphGrouping = TokenBudgetGrouping | ParagraphsPerCall
 
 
 @final
@@ -76,27 +176,70 @@ def parse_pass_mode(value: object) -> PassMode | None:
 class PassDefinition:
     name: str
     instruction: str
-    mode: PassMode
+    operation: PassOperation
     parameters: Mapping[str, JsonValue]
-    model: str | None
-    ascii: bool | None
-    ensure_paragraphs: ParagraphTriState | None = None
-    retranslate_untranslated: bool | None = None
+    model: str
+    ascii: bool
+    target: TargetLanguageVerdict
+    paragraph_tolerance: ParagraphTolerance = DEFAULT_PARAGRAPH_TOLERANCE
+    retranslate_untranslated: bool = False
     substitute_glossary_terms: bool = False
-    target_language: str | None = None
-    include_types: tuple[str, ...] = ()
+    include_types: GlossaryTypeSelection = ALL_GLOSSARY_TYPES
     style: StylePolicy = field(default_factory=StylePolicy)
     output: OutputPolicy = field(default_factory=OutputPolicy)
-    unit_paragraph_tolerance: int | None = None
-    pass_paragraph_tolerance: int | None = None
-    paragraphs_per_call: int = 0
-    concurrent_calls: int = 1
-    prompt_role: PromptRole | None = None
+    paragraph_grouping: ParagraphGrouping = TokenBudgetGrouping()
+    concurrent_calls: int = DEFAULT_CONCURRENT_CALLS
+    prompt_role: PromptSelection = CUSTOM_PROMPT_SELECTION
     prompt_sections: tuple[PromptSectionName, ...] = ()
     prompt_omitted_sections: tuple[PromptSectionName, ...] = ()
     prompt_section_origins: Mapping[PromptSectionName, PromptSectionOrigin] = (
         MappingProxyType({})
     )
+
+    @property
+    def mode(self) -> PassMode:
+        match self.operation:
+            case AnalysisOperation():
+                return "analysis"
+
+            case TranslateOperation():
+                return "translate"
+
+            case ReviewOperation():
+                return "review"
+
+            case UpdateGlossaryOperation():
+                return "update_glossary"
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class CustomInstruction:
+    text: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class BuiltInInstruction:
+    pass
+
+
+type PassInstruction = CustomInstruction | BuiltInInstruction
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class ExplicitModel:
+    value: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class InheritedModel:
+    pass
+
+
+type PassModel = ExplicitModel | InheritedModel
 
 
 @final
@@ -104,21 +247,20 @@ class PassDefinition:
 class PassDraft:
     name: str
     mode: PassMode
-    instruction: str | None
+    instruction: PassInstruction
     parameters: Mapping[str, JsonValue]
-    model: str | Unset = UNSET
-    ascii: bool | Unset = UNSET
-    ensure_paragraphs: ParagraphTriState | Unset = UNSET
-    retranslate_untranslated: bool | Unset = UNSET
-    substitute_glossary_terms: bool | Unset = UNSET
-    target_language: str | Unset = UNSET
-    include_types: tuple[str, ...] = ()
+    target: TargetLanguageVerdict
+    model: PassModel = InheritedModel()
+    ascii: bool = False
+    ensure_paragraphs: ParagraphOption = InheritedParagraphs()
+    retranslate_untranslated: bool = False
+    substitute_glossary_terms: bool = False
+    include_types: GlossaryTypeSelection = ALL_GLOSSARY_TYPES
     prompts: Mapping[PromptSectionName, PromptSectionOverride] = MappingProxyType({})
-    style_patch: StylePolicyPatch = field(default_factory=StylePolicyPatch)
-    output_patch: OutputPolicyPatch = field(default_factory=OutputPolicyPatch)
-    ensure_paragraphs_explicit: ParagraphTriState | Unset = UNSET
-    paragraphs_per_call: int | Unset = UNSET
-    concurrent_calls: int | Unset = UNSET
+    style: StylePolicy = field(default_factory=StylePolicy)
+    output: OutputPolicy = field(default_factory=OutputPolicy)
+    paragraph_grouping: ParagraphGrouping = TokenBudgetGrouping()
+    concurrent_calls: int = DEFAULT_CONCURRENT_CALLS
 
 
 @final
@@ -144,28 +286,9 @@ class Settings:
 @dataclass(frozen=True, kw_only=True, slots=True)
 class OptionDefaults:
     ascii: bool = False
-    ensure_paragraphs: ParagraphTriState = False
+    ensure_paragraphs: ParagraphOption = InheritedParagraphs()
     retranslate_untranslated: bool = False
     substitute_glossary_terms: bool = False
-    ensure_paragraphs_explicit: bool = False
-
-
-@final
-@dataclass(frozen=True, kw_only=True, slots=True)
-class Arguments:
-    config: str | Unset = UNSET
-    no_cache: bool = False
-    verbose: bool = False
-    print_log_path: bool = False
-    check_config: bool = False
-    dry_run: bool = False
-    prune_cache: int | Unset = UNSET
-    prune_logs: int | Unset = UNSET
-    best_effort: bool = False
-    glossary: tuple[str, ...] = ()
-    extract_glossary: str | Unset = UNSET
-    default_glossary: str | Unset = UNSET
-    no_structured_output: bool = False
 
 
 @final
@@ -173,11 +296,11 @@ class Arguments:
 class Setup:
     config: Config
     passes: tuple[PassDefinition, ...]
-    ensure_paragraphs: ParagraphTriState
-    target_language: str
-    source_language: str
+    ensure_paragraphs: ParagraphSetting
+    target: TargetLanguageVerdict
+    source: SourceLanguage
     config_warnings: tuple[str, ...] = ()
-    filter: FilterSettings | None = None
+    filter: FilterSettings = field(default_factory=FilterSettings)
     glossary_paths: tuple[str, ...] = ()
     glossary_entries: tuple[GlossaryEntry, ...] = ()
 
@@ -288,85 +411,43 @@ DEFAULT_MAXIMUM_TOKENS: Final = 100000
 
 @final
 @dataclass(frozen=True, slots=True)
-class PartialApiSettings:
-    base_url: str | Unset = UNSET
-    api_key: str | Unset = UNSET
-    model: str | Unset = UNSET
-    timeout: float | Unset = UNSET
-    maximum_tokens: int | Unset = UNSET
-    parameters: Mapping[str, JsonValue] | Unset = UNSET
-
-    def merge(self, extra: PartialApiSettings) -> PartialApiSettings:
-        def higher_layer_wins[L](lower: L | Unset, higher: L | Unset) -> L | Unset:
-            match higher:
-                case Unset():
-                    return lower
-
-                case _:
-                    return higher
-
-        match (self.parameters, extra.parameters):
-            case (Unset(), Unset()):
-                parameters: Mapping[str, JsonValue] | Unset = UNSET
-
-            case _:
-                parameters = MappingProxyType(
-                    {
-                        **(value_if_set(self.parameters) or {}),
-                        **(value_if_set(extra.parameters) or {}),
-                    }
-                )
-
-        return PartialApiSettings(
-            base_url=higher_layer_wins(self.base_url, extra.base_url),
-            api_key=higher_layer_wins(self.api_key, extra.api_key),
-            model=higher_layer_wins(self.model, extra.model),
-            timeout=higher_layer_wins(self.timeout, extra.timeout),
-            maximum_tokens=higher_layer_wins(self.maximum_tokens, extra.maximum_tokens),
-            parameters=parameters,
-        )
+class SuppliedApiSetting:
+    value: str
 
 
-DEFAULT_API_SETTINGS: Final = PartialApiSettings(
-    base_url="",
-    api_key="",
-    model="",
-    timeout=DEFAULT_TIMEOUT,
-    maximum_tokens=DEFAULT_MAXIMUM_TOKENS,
-    parameters=MappingProxyType({}),
-)
+@final
+@dataclass(frozen=True, slots=True)
+class MissingApiSetting:
+    pass
+
+
+type ApiSetting = SuppliedApiSetting | MissingApiSetting
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class ApiSettings:
+    base_url: ApiSetting = MissingApiSetting()
+    api_key: ApiSetting = MissingApiSetting()
+    model: ApiSetting = MissingApiSetting()
+    timeout: float = DEFAULT_TIMEOUT
+    maximum_tokens: int = DEFAULT_MAXIMUM_TOKENS
+    parameters: Mapping[str, JsonValue] = MappingProxyType({})
+
+
+DEFAULT_API_SETTINGS: Final = ApiSettings()
 
 
 def resolve_call_settings(
     config: Config, pass_definition: PassDefinition
 ) -> tuple[str, Mapping[str, JsonValue]]:
-    return (pass_definition.model or config.model), MappingProxyType(
+    return pass_definition.model, MappingProxyType(
         {**config.parameters, **pass_definition.parameters}
     )
 
 
-def paragraph_tolerance(value: bool | int | None) -> int | None:
-    if value is True:
-        return 0
-
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-        return value
-
-    return None
-
-
 def salt(*parts: str) -> str:
     return "\x00".join(parts)
-
-
-def effective_target_language(
-    global_target_language: str, pass_target_language: str | None
-) -> str:
-    return (
-        pass_target_language
-        if pass_target_language is not None
-        else global_target_language
-    )
 
 
 def glossary_salt_component(
@@ -387,36 +468,76 @@ def substitution_salt_component(pass_definition: PassDefinition) -> str:
     )
 
 
+def paragraph_tolerance_salt_text(tolerance: ParagraphTolerance) -> str:
+    match tolerance:
+        case ParagraphToleranceDisabled():
+            return "none"
+
+        case ParagraphToleranceWithin(count):
+            return str(count)
+
+
+def maximum_characters_salt_text(
+    maximum_characters: UnlimitedCharacters | CharacterLimit,
+) -> str:
+    match maximum_characters:
+        case UnlimitedCharacters():
+            return "none"
+
+        case CharacterLimit(count):
+            return str(count)
+
+
 def output_policy_salt_component(pass_definition: PassDefinition) -> str:
-    if pass_definition.prompt_role is None:
+    if pass_definition.prompt_role == CUSTOM_PROMPT_SELECTION:
         return ""
 
-    policy_values = (
-        ("unit_tolerance", pass_definition.unit_paragraph_tolerance),
-        ("pass_tolerance", pass_definition.pass_paragraph_tolerance),
-        ("maximum_characters", pass_definition.output.maximum_characters),
+    # the resolved tolerance has always carried the same value under both
+    # labels; keeping them preserves existing cache keys
+    tolerance_text = paragraph_tolerance_salt_text(pass_definition.paragraph_tolerance)
+    maximum_characters_text = maximum_characters_salt_text(
+        pass_definition.output.maximum_characters
     )
     return salt(
-        *(
-            "{}={}".format(label, "none" if value is None else value)
-            for label, value in policy_values
-        )
+        f"unit_tolerance={tolerance_text}",
+        f"pass_tolerance={tolerance_text}",
+        f"maximum_characters={maximum_characters_text}",
     )
+
+
+def target_language_salt_text(
+    language: TargetLanguageVerdict | NoLanguage,
+) -> str:
+    match language:
+        case NoLanguage():
+            return ""
+
+        case _:
+            return normalized_language_name(language.text)
+
+
+def source_language_salt_text(language: SourceLanguage | NoLanguage) -> str:
+    match language:
+        case NoLanguage():
+            return ""
+
+        case _:
+            return normalized_source_language(source_language_text(language))
 
 
 def pass_salt(
     pass_definition: PassDefinition,
     glossary: tuple[GlossaryEntry, ...] = (),
     retry_attempt: int = 0,
-    effective_language: str = "",
-    source_language: str = "",
+    effective_language: TargetLanguageVerdict | NoLanguage = NO_LANGUAGE,
+    source_language: SourceLanguage | NoLanguage = NO_LANGUAGE,
 ) -> str:
     base = salt(
         CACHE_SALT_VERSION,
         pass_definition.name,
         pass_definition.instruction,
-        normalized_language_name(effective_language),
-        normalized_source_language(source_language),
+        target_language_salt_text(effective_language),
+        source_language_salt_text(source_language),
         glossary_salt_component(pass_definition, glossary),
         substitution_salt_component(pass_definition),
     )
@@ -430,8 +551,8 @@ def pass_salt(
 def retranslation_salt(
     pass_definition: PassDefinition,
     glossary: tuple[GlossaryEntry, ...] = (),
-    effective_language: str = "",
-    source_language: str = "",
+    effective_language: TargetLanguageVerdict | NoLanguage = NO_LANGUAGE,
+    source_language: SourceLanguage | NoLanguage = NO_LANGUAGE,
 ) -> str:
     return salt(
         pass_salt(
@@ -441,4 +562,18 @@ def retranslation_salt(
             source_language=source_language,
         ),
         "retranslate",
+    )
+
+
+def ascii_fix_salt(
+    pass_definition: PassDefinition,
+    instruction: str,
+    target_language: TargetLanguageVerdict,
+) -> str:
+    return salt(
+        CACHE_SALT_VERSION,
+        "ascii-fix",
+        pass_definition.name,
+        normalized_language_name(target_language.text),
+        instruction,
     )

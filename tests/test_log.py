@@ -4,8 +4,8 @@ import io
 import re
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
-lazy from collections.abc import Callable
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final
 
 from fakes import (
     FakeHttp,
@@ -13,6 +13,7 @@ from fakes import (
     FakeStreamResponse,
     make_console,
     make_context,
+    no_sleep,
     stream_chunks,
     with_usage,
 )
@@ -20,6 +21,7 @@ from fakes import (
 from l2l import cli
 from l2l.effects import (
     RunLog,
+    Sleep,
     close_run_log,
     log_error,
     open_run_log,
@@ -28,16 +30,18 @@ from l2l.effects import (
 from l2l.errors import TranslationError, fail_http
 from l2l.exit_state import ExitKind, ExitState
 from l2l.http import chat
-from l2l.monads import NOTHING, Just, Ok, Result
+from l2l.monads import IO, Ok, Result
 from l2l.text import Usage
 lazy from l2l.json_values import JsonObject
 
 if TYPE_CHECKING:
     from l2l.context import HttpRequest, HttpResponse, OpenHTTP
 
-USAGE = {"prompt_tokens": 5, "completion_tokens": 6, "cost": 0.2}
+USAGE: Final = MappingProxyType(
+    {"prompt_tokens": 5, "completion_tokens": 6, "cost": 0.2}
+)
 
-CONFIG_TEXT = (
+CONFIG_TEXT: Final = (
     'target_language = "English"\n'
     "\n[api]\n"
     'base_url = "http://endpoint.test/v1"\n'
@@ -61,7 +65,7 @@ def run_l2l(
     tmp_path: Path,
     open_http: OpenHTTP,
     flags: list[str],
-    sleep: Callable[[float], None] | None = None,
+    sleep: Sleep = no_sleep,
 ) -> tuple[ExitState, str, str]:
     stdout, stderr = io.StringIO(), io.StringIO()
     state = cli.main(
@@ -76,7 +80,7 @@ def run_l2l(
         stderr,
         time.time,
         open_http,
-        sleep if sleep is not None else (lambda seconds: None),
+        sleep,
     ).run()
     return state, stdout.getvalue(), stderr.getvalue()
 
@@ -105,12 +109,11 @@ def test_run_log_captures_plain_request_and_response(tmp_path: Path) -> None:
     }
     http = FakeHttp([FakePlainResponse(body)])
     log = open_run_log(str(tmp_path), time.time).run()
-    assert isinstance(log.path, Just)
     run_context = make_context(console, http.open, log=log)
     result = chat(run_context, "sys", "user", "m", {"stream": False}, Usage()).run()
     assert isinstance(result, Ok)
     close_run_log(log).run()
-    content = Path(log.path.value).read_text(encoding="utf-8")
+    content = Path(log.path).read_text(encoding="utf-8")
     assert "REQUEST" in content
     assert '"stream": false' in content
     assert "RESPONSE" in content
@@ -125,8 +128,9 @@ def test_run_log_captures_http_error(tmp_path: Path) -> None:
 
     slept: list[float] = []
 
-    def record_sleep(seconds: float) -> None:
+    def record_sleep(seconds: float) -> IO[None]:
         slept.append(seconds)
+        return IO(lambda: None)
 
     state, _, _ = run_l2l(
         write_config(tmp_path), tmp_path, open_fail, ["--no-cache"], record_sleep
@@ -164,11 +168,17 @@ def test_log_path_printing_flags(tmp_path: Path) -> None:
 
 
 def test_run_log_write_ignores_absent_path() -> None:
-    run_log_write(RunLog(NOTHING, time.time), "x").run()
-    log_error(RunLog(NOTHING, time.time), "boom").run()
+    run_log_write(RunLog("", time.time), "x").run()
+    log_error(RunLog("", time.time), "boom").run()
+
+
+def parsed_print_log_path(arguments: list[str]) -> bool:
+    parsed = cli.parse_args(arguments).run()
+    assert isinstance(parsed, Ok)
+    return parsed.value.print_log_path
 
 
 def test_parse_args_print_log_path() -> None:
-    assert cli.parse_args(["-c", "cfg.toml", "-p"]).print_log_path
-    assert cli.parse_args(["-c", "cfg.toml", "--print-log-path"]).print_log_path
-    assert not cli.parse_args(["-c", "cfg.toml"]).print_log_path
+    assert parsed_print_log_path(["-c", "cfg.toml", "-p"])
+    assert parsed_print_log_path(["-c", "cfg.toml", "--print-log-path"])
+    assert not parsed_print_log_path(["-c", "cfg.toml"])

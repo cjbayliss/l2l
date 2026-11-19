@@ -4,8 +4,9 @@ import io
 import json
 import threading
 from dataclasses import replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, final
-lazy from collections.abc import Callable
+lazy from collections.abc import Callable, Mapping
 lazy from pathlib import Path
 
 from fakes import (
@@ -27,10 +28,11 @@ from l2l.errors import (
     describe,
     fail_http,
 )
-from l2l.exit_state import ExitKind, ExitState
-from l2l.glossary import GlossaryEntry
+from l2l.exit_state import ExitKind, ExitState, exit_message_text
+from l2l.glossary import GlossaryEntry, MissingGlossaryText, SuppliedGlossaryText
 from l2l.http import chat
 from l2l.json_values import JsonArray, JsonObject, JsonValue, is_json_object
+from l2l.languages import parse_target_language
 from l2l.monads import (
     IO,
     Err,
@@ -41,15 +43,34 @@ from l2l.monads import (
     io_result,
 )
 from l2l.pipeline import (
+    KeptInTargetScript,
+    ParagraphCountsMatch,
+    ParagraphCountsMismatch,
     State,
+    TranslatedReply,
+    UnresolvedReply,
     analyze_document,
+    classify_retranslation_reply,
     conclude_pass_result,
     conclude_state,
+    retranslation_check,
     run_pipeline,
     state_with_output,
 )
-from l2l.settings import PassDefinition
-from l2l.text import THINK_OPEN, Usage
+from l2l.prompts import ParagraphToleranceWithin
+from l2l.settings import (
+    AnalysisOperation,
+    ParagraphsPerCall,
+    PassDefinition,
+    ReviewOperation,
+    TranslateOperation,
+)
+from l2l.text import (
+    THINK_OPEN,
+    VALIDATED_OUTPUT,
+    UnvalidatedOutput,
+    Usage,
+)
 lazy from l2l.console import Console
 
 if TYPE_CHECKING:
@@ -57,17 +78,18 @@ if TYPE_CHECKING:
 
 
 def final_message(state: ExitState) -> str:
-    assert state.message is not None
-    return state.message
+    return exit_message_text(state.message)
 
 
-PARAGRAPH_TRANSLATIONS: Final[dict[str, str]] = {
-    "一。": "One.",
-    "二。": "Two.",
-    "三。": "Three.",
-    "四。": "Four.",
-    "五。": "Five.",
-}
+PARAGRAPH_TRANSLATIONS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "一。": "One.",
+        "二。": "Two.",
+        "三。": "Three.",
+        "四。": "Four.",
+        "五。": "Five.",
+    }
+)
 
 
 def request_content(request: HttpRequest) -> str:
@@ -85,7 +107,9 @@ def translated_chunks(request: HttpRequest) -> str:
 
 def batched_pass(concurrent_calls: int) -> PassDefinition:
     return replace(
-        translate_pass(), paragraphs_per_call=3, concurrent_calls=concurrent_calls
+        translate_pass(),
+        paragraph_grouping=ParagraphsPerCall(3),
+        concurrent_calls=concurrent_calls,
     )
 
 
@@ -135,7 +159,7 @@ def run_batched_pass(
     return state, stdout.getvalue()
 
 
-USAGE = {"prompt_tokens": 5, "completion_tokens": 6, "cost": 0.2}
+USAGE: Final = {"prompt_tokens": 5, "completion_tokens": 6, "cost": 0.2}
 
 
 def test_fold_io_short_circuits_on_error() -> None:
@@ -218,7 +242,15 @@ def test_run_pipeline_runs_analysis_before_translation() -> None:
     translated = with_usage(stream_chunks("Hello."), USAGE)
     http = FakeHttp([FakeStreamResponse(brief), FakeStreamResponse(translated)])
     run_context = make_context(console, http.open)
-    analysis = PassDefinition("prep", "Summarise.", "analysis", {}, None, False)
+    analysis = PassDefinition(
+        name="prep",
+        instruction="Summarise.",
+        operation=AnalysisOperation(),
+        parameters={},
+        model="model-x",
+        ascii=False,
+        target=parse_target_language("English"),
+    )
     stdout = io.StringIO()
     state = run_pipeline(
         run_context, (analysis, translate_pass()), "你好。", 0.0, stdout
@@ -238,7 +270,15 @@ def test_run_pipeline_wraps_analysis_failure() -> None:
         return fail_http("unreachable", "down")
 
     run_context = make_context(console, open_fail)
-    analysis = PassDefinition("prep", "Summarise.", "analysis", {}, None, False)
+    analysis = PassDefinition(
+        name="prep",
+        instruction="Summarise.",
+        operation=AnalysisOperation(),
+        parameters={},
+        model="model-x",
+        ascii=False,
+        target=parse_target_language("English"),
+    )
     state = run_pipeline(run_context, (analysis,), "你好。", 0.0, io.StringIO()).run()
     assert state.kind is ExitKind.RUNTIME_ERROR
     stderr.getvalue()
@@ -297,10 +337,14 @@ def test_unit_accepts_multiscript_output_for_japanese() -> None:
             )
         ]
     )
-    run_context = make_context(console, http.open, target_language="Japanese")
+    run_context = make_context(console, http.open)
     stdout = io.StringIO()
     state = run_pipeline(
-        run_context, (translate_pass(),), "你好。\n\n世界。", 0.0, stdout
+        run_context,
+        (translate_pass(target_language="Japanese"),),
+        "你好。\n\n世界。",
+        0.0,
+        stdout,
     ).run()
     assert state.kind is ExitKind.SUCCESS
     assert stdout.getvalue() == "こんにちは。\n\n世界です。\n"
@@ -321,7 +365,7 @@ def test_translate_pass_batches_paragraphs_per_call() -> None:
     stdout = io.StringIO()
     state = run_pipeline(
         run_context,
-        (replace(translate_pass(), paragraphs_per_call=3),),
+        (replace(translate_pass(), paragraph_grouping=ParagraphsPerCall(3)),),
         "一。\n\n二。\n\n三。\n\n四。\n\n五。",
         0.0,
         stdout,
@@ -403,7 +447,12 @@ def test_paragraph_count_mismatch_demotes_batches_to_one_paragraph_per_call() ->
     stdout = io.StringIO()
     state = run_pipeline(
         run_context,
-        (replace(translate_pass(ensure_paragraphs=True), paragraphs_per_call=3),),
+        (
+            replace(
+                translate_pass(paragraph_tolerance=ParagraphToleranceWithin(0)),
+                paragraph_grouping=ParagraphsPerCall(3),
+            ),
+        ),
         "你好。\n\n世界。",
         0.0,
         stdout,
@@ -424,11 +473,11 @@ def test_retranslation_uses_the_configured_target_scripts() -> None:
             FakeStreamResponse(with_usage(stream_chunks("Мир."), USAGE)),
         ]
     )
-    run_context = make_context(console, http.open, target_language="Russian")
+    run_context = make_context(console, http.open)
     stdout = io.StringIO()
     state = run_pipeline(
         run_context,
-        (translate_pass(retranslate_untranslated=True),),
+        (translate_pass(retranslate_untranslated=True, target_language="Russian"),),
         "你好。\n\n世界。",
         0.0,
         stdout,
@@ -490,20 +539,28 @@ def test_ascii_stage_preserves_retranslation_validated_and_problem() -> None:
     pass_definition = translate_pass(ascii_output=True, retranslate_untranslated=True)
     state = State(
         text="Hello.\n\n世界。",
-        analysis=None,
+        analysis="",
         usage=Usage(),
-        validated=True,
-        problem=None,
+        verdict=VALIDATED_OUTPUT,
         glossary=(),
     )
+
+    def refuse_retry(
+        accumulated: Usage, retry_started: float
+    ) -> IO[Result[State, TranslationError]]:
+        raise AssertionError("same-mode retry must not run")
+
     result = conclude_state(
-        run_context, pass_definition, state, ("你好。", "世界。")
+        run_context, pass_definition, state, ("你好。", "世界。"), refuse_retry, 0
     ).run()
     assert isinstance(result, Ok)
     assert result.value.text == "Hello.\n\n(world)."
-    assert result.value.validated is False
-    assert result.value.problem is not None
-    assert "世界。" in result.value.problem
+    match result.value.verdict:
+        case UnvalidatedOutput(problem):
+            assert "世界。" in problem
+
+        case _:
+            raise AssertionError("expected an unvalidated verdict")
     assert len(http.requests) == 4
 
 
@@ -512,11 +569,11 @@ def test_retranslation_accepts_non_latin_targets() -> None:
     http = FakeHttp(
         [FakeStreamResponse(with_usage(stream_chunks("Привет.\n\nМир."), USAGE))]
     )
-    run_context = make_context(console, http.open, target_language="Russian")
+    run_context = make_context(console, http.open)
     stdout = io.StringIO()
     state = run_pipeline(
         run_context,
-        (translate_pass(retranslate_untranslated=True),),
+        (translate_pass(retranslate_untranslated=True, target_language="Russian"),),
         "你好。\n\n世界。",
         0.0,
         stdout,
@@ -560,10 +617,10 @@ def test_retranslation_fails_when_paragraph_still_untranslated() -> None:
             FakeStreamResponse(with_usage(stream_chunks("世界。"), USAGE)),
         ]
     )
-    run_context = make_context(console, http.open, target_language="Zorblaxian")
+    run_context = make_context(console, http.open)
     state = run_pipeline(
         run_context,
-        (translate_pass(retranslate_untranslated=True),),
+        (translate_pass(retranslate_untranslated=True, target_language="Zorblaxian"),),
         echo,
         0.0,
         io.StringIO(),
@@ -600,13 +657,15 @@ def test_retranslation_ignores_letterless_paragraphs() -> None:
                 for reply in replies
             ]
         )
-        run_context = make_context(
-            console, http.open, verbose=True, target_language=target_language
-        )
+        run_context = make_context(console, http.open, verbose=True)
         stdout = io.StringIO()
         state = run_pipeline(
             run_context,
-            (translate_pass(retranslate_untranslated=True),),
+            (
+                translate_pass(
+                    retranslate_untranslated=True, target_language=target_language
+                ),
+            ),
             source,
             0.0,
             stdout,
@@ -657,7 +716,6 @@ def test_retranslation_target_script_results_are_cached(tmp_path: Path) -> None:
             console,
             http.open,
             cache_directory=str(cache_directory),
-            use_cache=True,
         )
         stdout = io.StringIO()
         state = run_pipeline(
@@ -687,13 +745,11 @@ def test_retranslation_best_effort_keeps_untranslated_paragraph() -> None:
             FakeStreamResponse(with_usage(stream_chunks("世界。"), USAGE)),
         ]
     )
-    run_context = make_context(
-        console, http.open, best_effort=True, target_language="Zorblaxian"
-    )
+    run_context = make_context(console, http.open, best_effort=True)
     stdout = io.StringIO()
     state = run_pipeline(
         run_context,
-        (translate_pass(retranslate_untranslated=True),),
+        (translate_pass(retranslate_untranslated=True, target_language="Zorblaxian"),),
         echo,
         0.0,
         stdout,
@@ -706,9 +762,13 @@ def test_retranslation_best_effort_keeps_untranslated_paragraph() -> None:
 
 def test_retranslation_is_skipped_by_default_or_on_paragraph_mismatch() -> None:
     cases = (
-        (translate_pass(), "你好。\n\n世界。", "你好。\n\n世界。"),
         (
-            translate_pass(retranslate_untranslated=True),
+            translate_pass(target_language="Zorblaxian"),
+            "你好。\n\n世界。",
+            "你好。\n\n世界。",
+        ),
+        (
+            translate_pass(retranslate_untranslated=True, target_language="Zorblaxian"),
             "你好。\n\n世界。",
             "Hello.\n\n世界。\n\n世界。",
         ),
@@ -716,7 +776,7 @@ def test_retranslation_is_skipped_by_default_or_on_paragraph_mismatch() -> None:
     for pass_definition, source, reply in cases:
         console, _ = make_console()
         http = FakeHttp([FakeStreamResponse(with_usage(stream_chunks(reply), USAGE))])
-        run_context = make_context(console, http.open, target_language="Zorblaxian")
+        run_context = make_context(console, http.open)
         stdout = io.StringIO()
         state = run_pipeline(run_context, (pass_definition,), source, 0.0, stdout).run()
         assert state.kind is ExitKind.SUCCESS
@@ -765,13 +825,15 @@ def test_retranslation_results_are_cached(tmp_path: Path) -> None:
             console,
             http.open,
             cache_directory=str(cache_directory),
-            target_language="Zorblaxian",
-            use_cache=True,
         )
         stdout = io.StringIO()
         state = run_pipeline(
             run_context,
-            (translate_pass(retranslate_untranslated=True),),
+            (
+                translate_pass(
+                    retranslate_untranslated=True, target_language="Zorblaxian"
+                ),
+            ),
             "你好。\n\n世界。",
             0.0,
             stdout,
@@ -793,11 +855,11 @@ def test_retranslation_majority_retries_pass_then_succeeds() -> None:
             FakeStreamResponse(with_usage(stream_chunks("Hello.\n\nWorld."), USAGE)),
         ]
     )
-    run_context = make_context(console, http.open, target_language="Zorblaxian")
+    run_context = make_context(console, http.open)
     stdout = io.StringIO()
     state = run_pipeline(
         run_context,
-        (translate_pass(retranslate_untranslated=True),),
+        (translate_pass(retranslate_untranslated=True, target_language="Zorblaxian"),),
         "你好。\n\n世界。",
         0.0,
         stdout,
@@ -821,11 +883,11 @@ def test_retranslation_majority_retries_then_falls_back_per_paragraph() -> None:
             FakeStreamResponse(with_usage(stream_chunks("World."), USAGE)),
         ]
     )
-    run_context = make_context(console, http.open, target_language="Zorblaxian")
+    run_context = make_context(console, http.open)
     stdout = io.StringIO()
     state = run_pipeline(
         run_context,
-        (translate_pass(retranslate_untranslated=True),),
+        (translate_pass(retranslate_untranslated=True, target_language="Zorblaxian"),),
         echo,
         0.0,
         stdout,
@@ -857,7 +919,6 @@ def test_retranslation_majority_retry_uses_fresh_cache_keys(tmp_path: Path) -> N
             console,
             http.open,
             cache_directory=str(cache_directory),
-            use_cache=True,
         )
         stdout = io.StringIO()
         state = run_pipeline(
@@ -876,7 +937,6 @@ def test_retranslation_majority_retry_uses_fresh_cache_keys(tmp_path: Path) -> N
             console,
             http.open,
             cache_directory=str(cache_directory),
-            use_cache=True,
         )
         stdout = io.StringIO()
         state = run_pipeline(
@@ -908,7 +968,6 @@ def test_retranslation_does_not_replay_an_echo_cached_by_the_pass(
             console,
             http.open,
             cache_directory=str(cache_directory),
-            use_cache=True,
         )
         stdout = io.StringIO()
         state = run_pipeline(
@@ -945,12 +1004,14 @@ def test_failed_retranslation_is_not_cached(tmp_path: Path) -> None:
             console,
             http.open,
             cache_directory=str(cache_directory),
-            target_language="Zorblaxian",
-            use_cache=True,
         )
         state = run_pipeline(
             run_context,
-            (single_paragraph_pass(retranslate_untranslated=True),),
+            (
+                single_paragraph_pass(
+                    retranslate_untranslated=True, target_language="Zorblaxian"
+                ),
+            ),
             "你好。",
             0.0,
             io.StringIO(),
@@ -989,14 +1050,19 @@ def test_analysis_brief_participates_in_cache_identity(tmp_path: Path) -> None:
             console,
             http.open,
             cache_directory=str(cache_directory),
-            use_cache=True,
         )
         stdout = io.StringIO()
         state = run_pipeline(
             run_context,
             (
                 PassDefinition(
-                    "prep", analysis_instruction, "analysis", {}, None, False
+                    name="prep",
+                    instruction=analysis_instruction,
+                    operation=AnalysisOperation(),
+                    parameters={},
+                    model="model-x",
+                    ascii=False,
+                    target=parse_target_language("English"),
                 ),
                 translate_pass(),
             ),
@@ -1036,11 +1102,15 @@ def test_retranslation_majority_retry_applies_to_single_paragraph_passes() -> No
             FakeStreamResponse(with_usage(stream_chunks("World."), USAGE)),
         ]
     )
-    run_context = make_context(console, http.open, target_language="Zorblaxian")
+    run_context = make_context(console, http.open)
     stdout = io.StringIO()
     state = run_pipeline(
         run_context,
-        (single_paragraph_pass(retranslate_untranslated=True),),
+        (
+            single_paragraph_pass(
+                retranslate_untranslated=True, target_language="Zorblaxian"
+            ),
+        ),
         "你好。\n\n世界。",
         0.0,
         stdout,
@@ -1089,7 +1159,14 @@ def test_retranslation_skips_analysis_passes() -> None:
     http = FakeHttp([FakeStreamResponse(brief)])
     run_context = make_context(console, http.open)
     analysis = PassDefinition(
-        "prep", "Summarise.", "analysis", {}, None, False, None, True
+        name="prep",
+        instruction="Summarise.",
+        operation=AnalysisOperation(),
+        parameters={},
+        model="model-x",
+        ascii=False,
+        target=parse_target_language("English"),
+        retranslate_untranslated=True,
     )
     stdout = io.StringIO()
     state = run_pipeline(run_context, (analysis,), "你好。", 0.0, stdout).run()
@@ -1103,7 +1180,15 @@ def test_ascii_enforcement_skips_analysis_passes() -> None:
     brief = with_usage(stream_chunks("Brief."), USAGE)
     http = FakeHttp([FakeStreamResponse(brief)])
     run_context = make_context(console, http.open)
-    analysis = PassDefinition("prep", "Summarise.", "analysis", {}, None, True)
+    analysis = PassDefinition(
+        name="prep",
+        instruction="Summarise.",
+        operation=AnalysisOperation(),
+        parameters={},
+        model="model-x",
+        ascii=True,
+        target=parse_target_language("English"),
+    )
     stdout = io.StringIO()
     state = run_pipeline(
         run_context, (analysis,), "你好。\n\n世界。", 0.0, stdout
@@ -1158,7 +1243,7 @@ def test_ensure_paragraphs_propagates_a_failed_first_attempt() -> None:
     run_context = make_context(console, open_fail)
     state = run_pipeline(
         run_context,
-        (translate_pass(ensure_paragraphs=True),),
+        (translate_pass(paragraph_tolerance=ParagraphToleranceWithin(0)),),
         "你好。",
         0.0,
         io.StringIO(),
@@ -1184,7 +1269,7 @@ def test_ensure_paragraphs_reports_a_failed_retry_attempt() -> None:
     run_context = make_context(console, open_thrice_then_fail)
     state = run_pipeline(
         run_context,
-        (translate_pass(ensure_paragraphs=True),),
+        (translate_pass(paragraph_tolerance=ParagraphToleranceWithin(0)),),
         "你好。\n\n世界。",
         0.0,
         io.StringIO(),
@@ -1214,16 +1299,15 @@ def test_single_paragraph_pass_validation_modes() -> None:
         run_context = make_context(console, http.open, best_effort=best_effort)
         stdout = io.StringIO()
         merged = PassDefinition(
-            "translate",
-            "T.",
-            "translate",
-            {},
-            None,
-            False,
-            True,
-            unit_paragraph_tolerance=0,
-            pass_paragraph_tolerance=0,
-            paragraphs_per_call=1,
+            name="translate",
+            instruction="T.",
+            operation=TranslateOperation(),
+            parameters={},
+            model="model-x",
+            ascii=False,
+            target=parse_target_language("English"),
+            paragraph_tolerance=ParagraphToleranceWithin(0),
+            paragraph_grouping=ParagraphsPerCall(1),
         )
         state = run_pipeline(run_context, (merged,), "你好。", 0.0, stdout).run()
         assert state.kind is expected_kind
@@ -1243,10 +1327,9 @@ def test_conclude_pass_result_attaches_the_pass_name_to_invalid_output() -> None
     run_context = make_context(console, FakeHttp([]).open)
     state = State(
         text="One.\n\nTwo.",
-        analysis=None,
+        analysis="",
         usage=Usage(),
-        validated=False,
-        problem="bad shape",
+        verdict=UnvalidatedOutput("bad shape"),
         glossary=(),
     )
     result = conclude_pass_result(run_context, translate_pass(), Ok(state))
@@ -1293,7 +1376,16 @@ def test_refine_pass_echoing_source_language_is_repaired_with_draft() -> None:
     )
     run_context = make_context(console, http.open)
     stdout = io.StringIO()
-    refine = PassDefinition("refine", "R.", "translate", {}, None, False, False, False)
+    refine = PassDefinition(
+        name="refine",
+        instruction="R.",
+        operation=TranslateOperation(),
+        parameters={},
+        model="model-x",
+        ascii=False,
+        target=parse_target_language("English"),
+        retranslate_untranslated=False,
+    )
     state = run_pipeline(
         run_context, (translate_pass(), refine), "你好。\n\n世界。", 0.0, stdout
     ).run()
@@ -1326,7 +1418,7 @@ def test_run_pipeline_cache_hit(tmp_path: Path) -> None:
         console, _stderr = make_console()
         http = FakeHttp([FakeStreamResponse(chunks)])
         run_context = make_context(
-            console, http.open, cache_directory=str(cache_directory), use_cache=True
+            console, http.open, cache_directory=str(cache_directory)
         )
         stdout = io.StringIO()
         state = run_pipeline(
@@ -1345,7 +1437,15 @@ def test_analysis_fails_fast_when_document_needs_multiple_parts() -> None:
     console, _stderr = make_console()
     http = FakeHttp([])
     run_context = make_context(console, http.open, maximum_tokens=40)
-    analysis_pass = PassDefinition("prep", "Brief.", "analysis", {}, None, False)
+    analysis_pass = PassDefinition(
+        name="prep",
+        instruction="Brief.",
+        operation=AnalysisOperation(),
+        parameters={},
+        model="model-x",
+        ascii=False,
+        target=parse_target_language("English"),
+    )
     result = analyze_document(
         run_context, analysis_pass, (), "一。二。三。四。", Usage()
     ).run()
@@ -1370,7 +1470,7 @@ def test_ensure_paragraphs_retries_pass_in_paragraph_mode() -> None:
     stdout = io.StringIO()
     state = run_pipeline(
         run_context,
-        (translate_pass(ensure_paragraphs=True),),
+        (translate_pass(paragraph_tolerance=ParagraphToleranceWithin(0)),),
         "你好。\n\n世界。",
         0.0,
         stdout,
@@ -1403,7 +1503,7 @@ def test_ensure_paragraphs_best_effort_warns_when_retry_still_differs() -> None:
     stdout = io.StringIO()
     state = run_pipeline(
         run_context,
-        (translate_pass(ensure_paragraphs=True),),
+        (translate_pass(paragraph_tolerance=ParagraphToleranceWithin(0)),),
         "你好。\n\n世界。",
         0.0,
         stdout,
@@ -1430,7 +1530,7 @@ def test_strict_translate_pass_escalates_before_failing_on_exhaustion() -> None:
     stdout = io.StringIO()
     state = run_pipeline(
         run_context,
-        (translate_pass(ensure_paragraphs=True),),
+        (translate_pass(paragraph_tolerance=ParagraphToleranceWithin(0)),),
         "你好。\n\n世界。",
         0.0,
         stdout,
@@ -1462,9 +1562,7 @@ def test_unit_validation_repairs_hallucinated_paragraph(tmp_path: Path) -> None:
             FakeStreamResponse(with_usage(stream_chunks("Chapter 4: Ruined."), USAGE)),
         ]
     )
-    run_context = make_context(
-        console, http.open, cache_directory=str(cache_directory), use_cache=True
-    )
+    run_context = make_context(console, http.open, cache_directory=str(cache_directory))
     stdout = io.StringIO()
     state = run_pipeline(
         run_context,
@@ -1498,9 +1596,7 @@ def test_unit_validation_strict_mode_fails_and_skips_cache(tmp_path: Path) -> No
             FakeStreamResponse(with_usage(stream_chunks(bad), USAGE)),
         ]
     )
-    run_context = make_context(
-        console, http.open, cache_directory=str(cache_directory), use_cache=True
-    )
+    run_context = make_context(console, http.open, cache_directory=str(cache_directory))
     stdout = io.StringIO()
     state = run_pipeline(
         run_context, (single_paragraph_pass(),), "你好。", 0.0, stdout
@@ -1531,7 +1627,6 @@ def test_unit_validation_best_effort_warns_and_skips_cache(tmp_path: Path) -> No
         console,
         http.open,
         cache_directory=str(cache_directory),
-        use_cache=True,
         best_effort=True,
     )
     stdout = io.StringIO()
@@ -1559,7 +1654,15 @@ def test_strict_mode_fails_the_run_on_empty_replies() -> None:
     run_context = make_context(console, http.open)
     stdout = io.StringIO()
     merged = PassDefinition(
-        "translate", "T.", "translate", {}, None, False, True, paragraphs_per_call=1
+        name="translate",
+        instruction="T.",
+        operation=TranslateOperation(),
+        parameters={},
+        model="model-x",
+        ascii=False,
+        target=parse_target_language("English"),
+        paragraph_tolerance=ParagraphToleranceWithin(0),
+        paragraph_grouping=ParagraphsPerCall(1),
     )
     state = run_pipeline(run_context, (merged,), "你好。", 0.0, stdout).run()
     assert state.kind is ExitKind.RUNTIME_ERROR
@@ -1583,7 +1686,7 @@ def test_unit_validation_repairs_dropped_chunk_paragraph() -> None:
     stdout = io.StringIO()
     state = run_pipeline(
         run_context,
-        (translate_pass(ensure_paragraphs=True),),
+        (translate_pass(paragraph_tolerance=ParagraphToleranceWithin(0)),),
         "你好。\n\n世界。",
         0.0,
         stdout,
@@ -1617,7 +1720,7 @@ def test_ensure_paragraphs_tolerance_accepts_small_drift() -> None:
     stdout = io.StringIO()
     state = run_pipeline(
         run_context,
-        (translate_pass(ensure_paragraphs=1),),
+        (translate_pass(paragraph_tolerance=ParagraphToleranceWithin(1)),),
         "你好。\n\n世界。",
         0.0,
         stdout,
@@ -1644,7 +1747,7 @@ def test_ensure_paragraphs_tolerance_exceeded_retries_in_paragraph_mode() -> Non
     stdout = io.StringIO()
     state = run_pipeline(
         run_context,
-        (translate_pass(ensure_paragraphs=1),),
+        (translate_pass(paragraph_tolerance=ParagraphToleranceWithin(1)),),
         "你好。\n\n世界。",
         0.0,
         stdout,
@@ -1668,16 +1771,15 @@ def test_paragraph_mode_stays_strict_despite_tolerance() -> None:
     run_context = make_context(console, http.open)
     stdout = io.StringIO()
     merged = PassDefinition(
-        "translate",
-        "T.",
-        "translate",
-        {},
-        None,
-        False,
-        2,
-        unit_paragraph_tolerance=0,
-        pass_paragraph_tolerance=2,
-        paragraphs_per_call=1,
+        name="translate",
+        instruction="T.",
+        operation=TranslateOperation(),
+        parameters={},
+        model="model-x",
+        ascii=False,
+        target=parse_target_language("English"),
+        paragraph_tolerance=ParagraphToleranceWithin(0),
+        paragraph_grouping=ParagraphsPerCall(1),
     )
     state = run_pipeline(run_context, (merged,), "你好。", 0.0, stdout).run()
     assert state.kind is ExitKind.SUCCESS
@@ -1846,17 +1948,28 @@ def test_run_pipeline_updates_glossary_mid_run(tmp_path: Path) -> None:
     run_context = make_context(
         console,
         http.open,
-        glossary_entries=(GlossaryEntry("南京", "Nanjing", None, "other"),),
-        glossary_update_path=str(glossary),
+        glossary_entries=(
+            GlossaryEntry(
+                "南京", SuppliedGlossaryText("Nanjing"), MissingGlossaryText(), "other"
+            ),
+        ),
     )
     stdout = io.StringIO()
     state = run_pipeline(
         run_context,
         (
-            update_pass(target_language="Chinese"),
-            PassDefinition("prep", "Brief.", "analysis", {}, None, False),
+            update_pass(target_language="Chinese", output_path=str(glossary)),
+            PassDefinition(
+                name="prep",
+                instruction="Brief.",
+                operation=AnalysisOperation(),
+                parameters={},
+                model="model-x",
+                ascii=False,
+                target=parse_target_language("English"),
+            ),
             translate_pass(),
-            single_paragraph_pass("review", mode="review"),
+            single_paragraph_pass("review", operation=ReviewOperation()),
         ),
         "你好南京大观园。",
         0.0,
@@ -1915,10 +2028,8 @@ def test_update_glossary_cached_reply_still_merges_and_writes(
                 console,
                 http.open,
                 cache_directory=str(cache_directory),
-                use_cache=True,
-                glossary_update_path=str(glossary),
             ),
-            (update_pass(),),
+            (update_pass(output_path=str(glossary)),),
             "你好。",
             0.0,
             stdout,
@@ -1929,6 +2040,63 @@ def test_update_glossary_cached_reply_still_merges_and_writes(
     second_state, second_output = run()
     assert (first_state.kind, second_state.kind) == (ExitKind.SUCCESS, ExitKind.SUCCESS)
     assert first_output == second_output == "你好。\n"
+    document = json.loads(glossary.read_text(encoding="utf-8"))
+    assert glossary_pairs(document) == [
+        ("大观园", "Grand View Garden"),
+    ]
+
+
+def test_update_glossary_corrupt_cached_reply_logs_and_recomputes(
+    tmp_path: Path,
+) -> None:
+    glossary = tmp_path / "glossary.json"
+    glossary.write_text("[]", encoding="utf-8")
+    cache_directory = tmp_path / "cache"
+    cache_directory.mkdir()
+
+    def run() -> tuple[FakeHttp, ExitState, str]:
+        console, stderr = make_console()
+        extraction = FakeStreamResponse(
+            with_usage(
+                stream_chunks(
+                    '[{"original": "大观园", "translated": "Grand View Garden"}]'
+                ),
+                USAGE,
+            )
+        )
+        http = FakeHttp([extraction])
+        stdout = io.StringIO()
+        state = run_pipeline(
+            make_context(
+                console,
+                http.open,
+                cache_directory=str(cache_directory),
+                verbose=True,
+            ),
+            (update_pass(output_path=str(glossary)),),
+            "你好。",
+            0.0,
+            stdout,
+        ).run()
+        return http, state, stderr.getvalue()
+
+    first_http, first_state, _first_log = run()
+    assert first_state.kind is ExitKind.SUCCESS
+    assert len(first_http.requests) == 1
+
+    # A raw-text hit reaches translated_to_glossary_reply unparsed, so the
+    # corruption must be logged and recomputed, not silently treated as a
+    # clean cache miss.
+    corrupted = 0
+    for cache_file in cache_directory.glob("*.txt"):
+        cache_file.write_text("kein JSON {{ 中", encoding="utf-8")
+        corrupted += 1
+    assert corrupted >= 1
+
+    second_http, second_state, second_log = run()
+    assert second_state.kind is ExitKind.SUCCESS
+    assert len(second_http.requests) == 1
+    assert "did not parse, recomputing" in second_log
     document = json.loads(glossary.read_text(encoding="utf-8"))
     assert glossary_pairs(document) == [
         ("大观园", "Grand View Garden"),
@@ -1960,11 +2128,13 @@ def test_update_glossary_cache_respects_effective_target_language(
                 console,
                 http.open,
                 cache_directory=str(cache_directory),
-                use_cache=True,
-                glossary_update_path=str(glossary),
-                target_language=target_language,
             ),
-            (update_pass(),),
+            (
+                update_pass(
+                    target_language=target_language,
+                    output_path=str(glossary),
+                ),
+            ),
             "你好。",
             0.0,
             stdout,
@@ -1980,39 +2150,34 @@ def test_update_glossary_cache_respects_effective_target_language(
     assert "Target language: French" in second_payload["messages"][1]["content"]
 
 
-def test_update_glossary_pass_without_glossary_path_fails_the_run() -> None:
-    console, _stderr = make_console()
-    http = FakeHttp([])
-    run_context = make_context(console, http.open)
-    stdout = io.StringIO()
-    state = run_pipeline(run_context, (update_pass(),), "你好。", 0.0, stdout).run()
-    assert state.kind is ExitKind.RUNTIME_ERROR
-    assert http.requests == []
-    assert (
-        "an update_glossary pass requires at least one --glossary file on the "
-        "command line" in final_message(state)
-    )
-
-
 def test_state_with_output_preserves_identity_and_merges_validation() -> None:
-    entry = GlossaryEntry("name", "name", None, "other")
+    entry = GlossaryEntry(
+        "name", SuppliedGlossaryText("name"), MissingGlossaryText(), "other"
+    )
     state = State(
         text="old",
         analysis="brief",
         usage=Usage(),
-        validated=False,
-        problem="prior",
+        verdict=UnvalidatedOutput("prior"),
         glossary=(entry,),
     )
-    updated = state_with_output(state, "new", Usage(prompt_tokens=1), True, None)
+    updated = state_with_output(state, "new", Usage(prompt_tokens=1), VALIDATED_OUTPUT)
     assert updated.text == "new"
     assert updated.analysis == "brief"
     assert updated.glossary == (entry,)
-    assert updated.validated is False
-    assert updated.problem == "prior"
-    newer = state_with_output(updated, "newer", Usage(), True, "fresh")
-    assert newer.validated is False
-    assert newer.problem == "fresh"
+    match updated.verdict:
+        case UnvalidatedOutput(problem):
+            assert problem == "prior"
+
+        case _:
+            raise AssertionError("expected the prior verdict to be preserved")
+    newer = state_with_output(updated, "newer", Usage(), UnvalidatedOutput("fresh"))
+    match newer.verdict:
+        case UnvalidatedOutput(problem):
+            assert problem == "fresh"
+
+        case _:
+            raise AssertionError("expected the fresh problem to win")
 
 
 def test_text_pass_injects_only_chunk_selected_glossary_entries() -> None:
@@ -2027,9 +2192,21 @@ def test_text_pass_injects_only_chunk_selected_glossary_entries() -> None:
         console,
         http.open,
         glossary_entries=(
-            GlossaryEntry("林黛玉", "Lin Daiyu", "she/her", "character"),
-            GlossaryEntry("大观园", "Grand View Garden", None, "place"),
-            GlossaryEntry("金陵", "Jinling", None, "place"),
+            GlossaryEntry(
+                "林黛玉",
+                SuppliedGlossaryText("Lin Daiyu"),
+                SuppliedGlossaryText("she/her"),
+                "character",
+            ),
+            GlossaryEntry(
+                "大观园",
+                SuppliedGlossaryText("Grand View Garden"),
+                MissingGlossaryText(),
+                "place",
+            ),
+            GlossaryEntry(
+                "金陵", SuppliedGlossaryText("Jinling"), MissingGlossaryText(), "place"
+            ),
         ),
     )
     stdout = io.StringIO()
@@ -2066,7 +2243,12 @@ def test_untranslated_glossary_term_triggers_repair() -> None:
         console,
         http.open,
         glossary_entries=(
-            GlossaryEntry("林黛玉", "Lin Daiyu", "she/her", "character"),
+            GlossaryEntry(
+                "林黛玉",
+                SuppliedGlossaryText("Lin Daiyu"),
+                SuppliedGlossaryText("she/her"),
+                "character",
+            ),
         ),
     )
     stdout = io.StringIO()
@@ -2080,3 +2262,28 @@ def test_untranslated_glossary_term_triggers_repair() -> None:
     assert "untranslated glossary term" in retry_user
     assert "林黛玉" in retry_user
     assert "Lin Daiyu" in retry_user
+
+
+def test_classify_retranslation_reply_distinguishes_kept_from_translated() -> None:
+    assert classify_retranslation_reply("一。", "One.", ("Latn",), {}) == (
+        TranslatedReply("One.")
+    )
+    assert classify_retranslation_reply("一。", "一。", ("Hani",), {}) == (
+        KeptInTargetScript("一。")
+    )
+    assert classify_retranslation_reply("一。", "Привет.", ("Hani",), {}) == (
+        UnresolvedReply()
+    )
+
+
+def test_retranslation_check_encodes_paragraph_count_comparison() -> None:
+    console, _ = make_console()
+    run_context = make_context(console, FakeHttp([]).open)
+    matched = retranslation_check(
+        run_context, translate_pass(), "One.\n\nTwo.", ("一。", "二。")
+    )
+    assert matched.counts == ParagraphCountsMatch(flagged=())
+    mismatched = retranslation_check(
+        run_context, translate_pass(), "一。\n\n二。\n\n三。", ("一。", "二。")
+    )
+    assert mismatched.counts == ParagraphCountsMismatch()

@@ -2,8 +2,9 @@
 
 import json
 from dataclasses import replace
-from typing import TYPE_CHECKING, cast, final
-lazy from collections.abc import Callable
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, final
+lazy from collections.abc import Callable, Mapping
 
 import pycurl
 from fakes import (
@@ -23,12 +24,24 @@ from http_server import JsonReply, json_reply, local_endpoint, raw_reply
 
 from l2l.cli import curl_open_http
 from l2l.console import Console, toggle_verbose
-from l2l.errors import ConfigError, HttpError, TranslationError, describe, fail_http
+from l2l.errors import (
+    ConfigError,
+    HttpError,
+    HttpStatusError,
+    NamedProvider,
+    ProviderNotReported,
+    RetryAfter,
+    RetryAfterNotReported,
+    TranslationError,
+    describe,
+    fail_http,
+    fail_http_status,
+)
 from l2l.http import (
+    AcceptHeader,
     CurlResponse,
     StreamState,
     chat,
-    curl_error_code,
     curl_error_detail,
     curl_open,
     drive_stream,
@@ -36,19 +49,24 @@ from l2l.http import (
     http_post_json,
     http_request,
     http_stream,
+    ignore_raw_line,
+    ignore_reasoning,
     is_error_status_line,
     is_openrouter,
     log_all,
     noproxy_for,
+    parse_provider_routing,
+    provider_routing_json,
     proxy_for,
+    retry_after_header,
     retry_after_seconds,
+    status_failure,
     with_blocked_providers,
 )
+from l2l.json_values import is_string_array
 from l2l.monads import (
     IO,
-    NOTHING,
     Err,
-    Just,
     Ok,
     Result,
     cons_to_tuple,
@@ -66,7 +84,9 @@ lazy from l2l.json_values import JsonObject
 if TYPE_CHECKING:
     from l2l.context import Context, HttpRequest, HttpResponse, OpenHTTP
 
-USAGE = {"prompt_tokens": 5, "completion_tokens": 6, "cost": 0.2}
+USAGE: Final = MappingProxyType(
+    {"prompt_tokens": 5, "completion_tokens": 6, "cost": 0.2}
+)
 
 
 def test_curl_open_returns_a_configured_response() -> None:
@@ -82,7 +102,7 @@ def test_curl_open_returns_a_configured_response() -> None:
 
 def test_curl_open_reports_an_unreachable_endpoint() -> None:
     console, _ = make_console()
-    curl = FakeCurl(error=pycurl.error(7, "Failed to connect to endpoint"))
+    curl = FakeCurl(errors=(pycurl.error(7, "Failed to connect to endpoint"),))
     http = FakeCurlHttp([curl])
     run_context = make_context(console, http.open)
     result = http_post_json(run_context, {"model": "m"}).run()
@@ -102,10 +122,25 @@ def test_curl_open_parses_status_and_retry_after() -> None:
             b"slow down",
             429,
             "slow down",
-            7.0,
+            RetryAfter(7.0),
         ),
-        (500, (b"Retry-After: bogus\r\n",), b"boom", 500, "boom", None),
-        (400, (), b"nope", 400, "nope", None),
+        (
+            429,
+            (b"Retry-After: 0\r\n",),
+            b"slow down",
+            429,
+            "slow down",
+            RetryAfter(0.0),
+        ),
+        (
+            500,
+            (b"Retry-After: bogus\r\n",),
+            b"boom",
+            500,
+            "boom",
+            RetryAfterNotReported(),
+        ),
+        (400, (), b"nope", 400, "nope", RetryAfterNotReported()),
     )
     for status, headers, chunks, expected_status, detail, retry_after in cases:
         console, _ = make_console()
@@ -115,8 +150,7 @@ def test_curl_open_parses_status_and_retry_after() -> None:
         result = http_post_json(run_context, {"model": "m"}).run()
         assert isinstance(result, Err)
         failure = result.error
-        assert isinstance(failure, HttpError)
-        assert failure.kind == "status"
+        assert isinstance(failure, HttpStatusError)
         assert failure.status == expected_status
         assert failure.detail == detail
         assert failure.retry_after == retry_after
@@ -125,7 +159,7 @@ def test_curl_open_parses_status_and_retry_after() -> None:
 
 def test_curl_open_survives_a_single_argument_error() -> None:
     console, _ = make_console()
-    curl = FakeCurl(error=pycurl.error(28))
+    curl = FakeCurl(errors=(pycurl.error(28),))
     http = FakeCurlHttp([curl])
     run_context = make_context(console, http.open)
     result = http_post_json(run_context, {"model": "m"}).run()
@@ -135,9 +169,8 @@ def test_curl_open_survives_a_single_argument_error() -> None:
     assert failure.kind == "unreachable"
 
 
-def test_curl_error_helpers_tolerate_an_empty_error() -> None:
+def test_curl_error_detail_tolerates_an_empty_error() -> None:
     empty = pycurl.error()
-    assert curl_error_code(empty) == 0
     assert curl_error_detail(empty) == str(empty)
 
 
@@ -155,13 +188,26 @@ def test_http_request_builds_url_body_and_headers() -> None:
     console, _ = make_console()
     run_context = make_context(console, FakeCurlHttp([]).open)
     request = http_request(
-        run_context.config, {"model": "m"}, accept="text/event-stream"
+        run_context.config,
+        {"model": "m"},
+        accept=AcceptHeader("text/event-stream"),
     )
     assert request.url == "http://endpoint.test/v1/chat/completions"
     assert json.loads(request.body) == {"model": "m"}
     assert request.headers["Authorization"] == "Bearer key"
     assert request.headers["Content-Type"] == "application/json"
     assert request.headers["Accept"] == "text/event-stream"
+
+
+def test_http_request_distinguishes_default_and_empty_accept_headers() -> None:
+    console, _ = make_console()
+    run_context = make_context(console, FakeCurlHttp([]).open)
+    default_request = http_request(run_context.config, {"model": "m"})
+    empty_request = http_request(
+        run_context.config, {"model": "m"}, accept=AcceptHeader("")
+    )
+    assert "Accept" not in default_request.headers
+    assert empty_request.headers["Accept"] == ""
 
 
 def test_curl_response_sets_expected_options() -> None:
@@ -181,11 +227,10 @@ def test_curl_response_sets_expected_options() -> None:
     assert curl.options[pycurl.FOLLOWLOCATION] == 1
     assert curl.options[pycurl.MAXREDIRS] == 10
     headers = curl.options[pycurl.HTTPHEADER]
-    assert isinstance(headers, list)
-    configured_headers = cast("list[str]", headers)
-    assert "Authorization: Bearer key" in configured_headers
-    assert "Content-Type: application/json" in configured_headers
-    assert any(header.startswith("User-Agent: l2l/") for header in configured_headers)
+    assert is_string_array(headers)
+    assert "Authorization: Bearer key" in headers
+    assert "Content-Type: application/json" in headers
+    assert any(header.startswith("User-Agent: l2l/") for header in headers)
     assert curl.closed
 
 
@@ -207,19 +252,23 @@ def test_proxy_for_prefers_scheme_specific_variables() -> None:
         "https_proxy": "http://b:2",
         "ALL_PROXY": "http://c:3",
     }
-    assert proxy_for("https://endpoint.test/v1", environment) == Just("http://b:2")
-    assert proxy_for("http://endpoint.test/v1", environment) == Just("http://a:1")
-    assert proxy_for("https://endpoint.test/v1", {}) is NOTHING
-    assert noproxy_for({"NO_PROXY": "x"}) == Just("x")
-    assert noproxy_for({}) is NOTHING
+    assert proxy_for("https://endpoint.test/v1", environment) == "http://b:2"
+    assert proxy_for("http://endpoint.test/v1", environment) == "http://a:1"
+    assert proxy_for("https://endpoint.test/v1", {}) == ""
+    assert noproxy_for({"NO_PROXY": "x"}) == "x"
+    assert noproxy_for({}) == ""
 
 
-def test_retry_after_seconds_handles_garbage() -> None:
-    assert retry_after_seconds(None) is NOTHING
-    assert retry_after_seconds("") is NOTHING
-    assert retry_after_seconds("bogus") is NOTHING
-    assert retry_after_seconds("-3") == Just(0.0)
-    assert retry_after_seconds("7") == Just(7.0)
+def test_retry_after_seconds_distinguishes_absent_invalid_and_zero() -> None:
+    assert retry_after_header(()) == RetryAfterNotReported()
+    assert retry_after_header((b"content-type: text/plain\r\n",)) == (
+        RetryAfterNotReported()
+    )
+    assert retry_after_seconds("") == RetryAfterNotReported()
+    assert retry_after_seconds("bogus") == RetryAfterNotReported()
+    assert retry_after_seconds("-3") == RetryAfterNotReported()
+    assert retry_after_seconds("0") == RetryAfter(0.0)
+    assert retry_after_seconds("7") == RetryAfter(7.0)
 
 
 def test_chat_retries_transient_failures_then_succeeds() -> None:
@@ -268,7 +317,7 @@ def test_chat_honours_retry_after_header() -> None:
     ) -> Result[HttpResponse, TranslationError]:
         calls.append(request)
         if len(calls) == 1:
-            return fail_http("status", "slow down", 429, 9.0)
+            return fail_http_status("slow down", 429, RetryAfter(9.0))
 
         return Ok(FakeStreamResponse(chunks))
 
@@ -536,7 +585,7 @@ def test_chat_reopens_a_stream_without_stream_options() -> None:
     ) -> Result[HttpResponse, TranslationError]:
         requests.append(request)
         if "stream_options" in json.loads(request.body):
-            return fail_http("status", "stream_options is unsupported", 400)
+            return status_failure(400, (b"stream_options is unsupported",), ())
 
         return Ok(FakeStreamResponse(chunks))
 
@@ -546,6 +595,17 @@ def test_chat_reopens_a_stream_without_stream_options() -> None:
     assert result.value.text == "Hi"
     assert len(requests) == 2
     assert "stream_options" not in json.loads(requests[1].body)
+
+
+def test_chat_rejects_a_non_boolean_stream_flag() -> None:
+    console, _ = make_console()
+    run_context = make_context(console, FakeHttp([]).open)
+    for stream_flag in ("yes", None):
+        result = chat(
+            run_context, "sys", "user text", "m", {"stream": stream_flag}, Usage()
+        ).run()
+        assert isinstance(result, Err)
+        assert "stream must be a boolean" in describe(result.error)
 
 
 def test_chat_reopens_a_curl_stream_without_stream_options() -> None:
@@ -577,7 +637,12 @@ def test_http_stream_retries_only_when_the_request_sends_stream_options() -> Non
     def plain_drive(
         response: HttpResponse,
     ) -> IO[Result[StreamState, TranslationError]]:
-        return drive_stream(response, lambda label, count: io_pure(None))
+        return drive_stream(
+            response,
+            lambda label, count: io_pure(None),
+            ignore_raw_line,
+            ignore_reasoning,
+        )
 
     outcome = http_stream(run_context, {"model": "m"}, plain_drive).run()
     assert isinstance(outcome, Err)
@@ -591,6 +656,33 @@ def test_http_stream_retries_only_when_the_request_sends_stream_options() -> Non
     assert isinstance(outcome, Err)
     assert len(retrying.requests) == 2
     assert b"stream_options" not in retrying.requests[1].body
+
+
+def test_http_stream_does_not_retry_unrelated_status_failures() -> None:
+    console, _ = make_console()
+    curl = FakeCurl(
+        status=400,
+        headers=(b"HTTP/1.1 400 Bad Request\r\n",),
+        chunks=(b"model not found",),
+    )
+    guarded = FakeCurlHttp([curl])
+    run_context = make_context(console, guarded.open)
+
+    def plain_drive(
+        response: HttpResponse,
+    ) -> IO[Result[StreamState, TranslationError]]:
+        return drive_stream(
+            response,
+            lambda label, count: io_pure(None),
+            ignore_raw_line,
+            ignore_reasoning,
+        )
+
+    outcome = http_stream(
+        run_context, {"model": "m", "stream_options": {}}, plain_drive
+    ).run()
+    assert isinstance(outcome, Err)
+    assert len(guarded.requests) == 1
 
 
 def test_chat_reports_endpoint_error_events_from_a_stream() -> None:
@@ -711,7 +803,7 @@ def test_chat_reports_a_dropped_stream_without_retrying() -> None:
     console, _ = make_console()
     curl = FakeCurl(
         chunks=sse_bytes(stream_chunks("Hi")),
-        error=pycurl.error(56, "Recv failure: connection reset"),
+        errors=(pycurl.error(56, "Recv failure: connection reset"),),
     )
     http = FakeCurlHttp([curl])
     run_context = make_context(console, http.open, sleep=sleep)
@@ -735,8 +827,7 @@ def test_chat_does_not_feed_error_bodies_to_the_stream_pipeline() -> None:
     result = chat(run_context, "sys", "user text", "m", {}, Usage()).run()
     assert isinstance(result, Err)
     failure = result.error
-    assert isinstance(failure, HttpError)
-    assert failure.kind == "status"
+    assert isinstance(failure, HttpStatusError)
     assert "poison" in failure.detail
 
 
@@ -761,11 +852,10 @@ def test_curl_response_uses_the_final_response_after_redirects() -> None:
     result = http_post_json(run_context, {"model": "m"}).run()
     assert isinstance(result, Err)
     failure = result.error
-    assert isinstance(failure, HttpError)
-    assert failure.kind == "status"
+    assert isinstance(failure, HttpStatusError)
     assert failure.status == 429
     assert failure.detail == "slow down"
-    assert failure.retry_after == 3.0
+    assert failure.retry_after == RetryAfter(3.0)
 
 
 def test_log_all_writes_each_message_when_verbose() -> None:
@@ -776,7 +866,9 @@ def test_log_all_writes_each_message_when_verbose() -> None:
     assert stream.getvalue() == "one\ntwo\n"
 
 
-DIRECT_ENVIRONMENT = {"no_proxy": "127.0.0.1,localhost"}
+DIRECT_ENVIRONMENT: Final[Mapping[str, str]] = MappingProxyType(
+    {"no_proxy": "127.0.0.1,localhost"}
+)
 
 
 def local_context(console: Console, endpoint_url: str) -> Context:
@@ -813,11 +905,10 @@ def test_http_post_json_reports_a_status_failure_from_a_local_server() -> None:
         ).run()
     assert isinstance(result, Err)
     failure = result.error
-    assert isinstance(failure, HttpError)
-    assert failure.kind == "status"
+    assert isinstance(failure, HttpStatusError)
     assert failure.status == 429
     assert failure.detail == "slow down"
-    assert failure.retry_after == 7.0
+    assert failure.retry_after == RetryAfter(7.0)
 
 
 def test_http_post_json_reports_invalid_json_from_a_local_server() -> None:
@@ -860,7 +951,7 @@ def test_chat_streams_a_completion_from_a_local_server() -> None:
     assert "include_usage" in stream_options
 
 
-OPENROUTER_429_DETAIL = (
+OPENROUTER_429_DETAIL: Final = (
     '{"error":{"message":"Provider returned error","code":429,'
     '"metadata":{"raw":"deepseek is temporarily rate-limited upstream. '
     'Please retry shortly: https://openrouter.ai/settings/integrations",'
@@ -883,27 +974,69 @@ def test_is_openrouter_matches_the_base_url() -> None:
 
 
 def test_failed_provider_name_extracts_the_provider_from_the_detail() -> None:
-    failure = fail_http("status", OPENROUTER_429_DETAIL, 429).error
-    assert failed_provider_name(failure) == "Modal"
-    assert failed_provider_name(fail_http("status", "slow down", 429).error) is None
-    assert failed_provider_name(ConfigError("nope")) is None
+    failure = fail_http_status(OPENROUTER_429_DETAIL, 429).error
+    assert failed_provider_name(failure) == NamedProvider("Modal")
+    unnamed = fail_http_status("slow down", 429).error
+    assert failed_provider_name(unnamed) == ProviderNotReported()
+    assert failed_provider_name(ConfigError("nope")) == ProviderNotReported()
+
+
+def test_parse_provider_routing_rejects_non_string_ignore_entries() -> None:
+    parsed = parse_provider_routing({"provider": {"ignore": ["Modal", 5]}})
+    assert isinstance(parsed, Err)
+    assert "provider.ignore must be a list of provider names" in describe(parsed.error)
+
+    well_formed = parse_provider_routing({"provider": {"ignore": ["Modal"]}})
+    assert isinstance(well_formed, Ok)
+    assert well_formed.value.ignore == frozenset({"Modal"})
+
+    missing = parse_provider_routing({"provider": {}})
+    assert isinstance(missing, Ok)
+    assert missing.value.ignore == frozenset()
+    absent = parse_provider_routing({})
+    assert isinstance(absent, Ok)
+    assert absent.value.parsed == {}
+    assert absent.value.ignore == frozenset()
+
+
+def test_parse_provider_routing_rejects_present_malformed_values() -> None:
+    malformed_payloads: tuple[JsonObject, ...] = (
+        {"provider": None},
+        {"provider": []},
+        {"provider": "Modal"},
+        {"provider": 5},
+        {"provider": {"ignore": None}},
+        {"provider": {"ignore": {}}},
+        {"provider": {"ignore": "Modal"}},
+        {"provider": {"ignore": 5}},
+    )
+    for payload in malformed_payloads:
+        assert isinstance(parse_provider_routing(payload), Err)
 
 
 def test_with_blocked_providers_adds_an_ignore_list_on_openrouter() -> None:
     console, _ = make_console()
     run_context = openrouter_context(console, FakeHttp([]).open)
-    payload: JsonObject = {"model": "m", "provider": {"order": ["A"]}}
+    routing = parse_provider_routing({"model": "m", "provider": {"order": ["A"]}})
+    assert isinstance(routing, Ok)
     scoped = with_blocked_providers(
-        run_context.config, payload, frozenset({"Modal", "DeepInfra"})
+        run_context.config, routing.value, frozenset({"Modal", "DeepInfra"})
     )
-    assert scoped["provider"] == {
+    assert provider_routing_json(scoped) == {
         "order": ["A"],
         "ignore": ["DeepInfra", "Modal"],
     }
-    plain = {"model": "m"}
-    assert with_blocked_providers(run_context.config, plain, frozenset()) is plain
+    plain_routing = parse_provider_routing({"model": "m"})
+    assert isinstance(plain_routing, Ok)
+    assert (
+        with_blocked_providers(run_context.config, plain_routing.value, frozenset())
+        is plain_routing.value
+    )
     other = make_context(console, FakeHttp([]).open)
-    assert with_blocked_providers(other.config, plain, frozenset({"Modal"})) is plain
+    assert (
+        with_blocked_providers(other.config, plain_routing.value, frozenset({"Modal"}))
+        is plain_routing.value
+    )
 
 
 def rate_limited_providers_open(
@@ -918,7 +1051,7 @@ def rate_limited_providers_open(
         index = len(requests) - 1
         if index < len(providers):
             detail = OPENROUTER_429_DETAIL.replace("Modal", providers[index])
-            return fail_http("status", detail, 429)
+            return fail_http_status(detail, 429)
 
         return Ok(FakeStreamResponse(chunks))
 
@@ -926,7 +1059,7 @@ def rate_limited_providers_open(
 
 
 def rate_limited_chat_context(
-    providers: tuple[str, ...], provider_block_attempts: int | None = None
+    providers: tuple[str, ...], provider_block_attempts: int = 8
 ) -> tuple[Context, list[HttpRequest], Callable[[], tuple[float, ...]]]:
     sleep, sleeps = make_sleep_recorder()
     console, _ = make_console()
@@ -935,9 +1068,9 @@ def rate_limited_chat_context(
     run_context = openrouter_context(
         console, rate_limited_providers_open(requests, chunks, providers)
     )
-    settings = run_context.settings
-    if provider_block_attempts is not None:
-        settings = replace(settings, provider_block_attempts=provider_block_attempts)
+    settings = replace(
+        run_context.settings, provider_block_attempts=provider_block_attempts
+    )
     return replace(run_context, sleep=sleep, settings=settings), requests, sleeps
 
 

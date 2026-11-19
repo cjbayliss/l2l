@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import reduce
+from itertools import count
 from types import MappingProxyType
-from typing import Final, Protocol, assert_never, final
+from typing import Final, Protocol, final
 
 import pycurl
 
@@ -18,10 +18,19 @@ from l2l.effects import log_entry, log_error, log_request, run_log_write
 from l2l.errors import (
     HttpError,
     HttpKind,
+    HttpStatusError,
+    NamedProvider,
+    ProviderName,
+    ProviderNotReported,
+    RetryAfter,
+    RetryAfterNotReported,
+    RetryAfterValue,
     TranslationError,
     describe,
     fail_budget,
+    fail_config,
     fail_http,
+    fail_http_status,
 )
 from l2l.json_values import (
     JsonArray,
@@ -29,17 +38,13 @@ from l2l.json_values import (
     JsonValue,
     is_json_array,
     is_json_object,
-    is_object_list,
-    is_object_table,
+    is_json_value,
+    is_string_array,
 )
 from l2l.monads import (
     IO,
-    NOTHING,
-    Cons,
+    ConsList,
     Err,
-    Just,
-    Maybe,
-    Nothing,
     Ok,
     Reference,
     Result,
@@ -58,29 +63,36 @@ from l2l.monads import (
     io_result_bind,
     io_result_map,
     line_push,
-    maybe_either,
-    maybe_from_optional,
-    maybe_map,
-    maybe_or,
-    maybe_to_optional,
     modify_reference_with,
+    new_reference,
     read_reference,
     reference_collector,
     reference_gate,
     reference_write_when,
     result_bind,
+    result_either,
+    result_map,
+    result_sequence,
 )
 from l2l.text import (
+    VALIDATED_OUTPUT,
+    OutputVerdict,
+    ReportedUsage,
+    SeekingOpeningTag,
     SseDone,
     SseEvent,
     SseMalformed,
     SseState,
-    ThinkState,
+    ThinkingState,
     Translated,
+    UnvalidatedOutput,
     Usage,
+    UsageNotReported,
+    ValidatedOutput,
     add_usage,
     estimate_tokens,
     parse_float,
+    parse_reported_usage,
     sse_step,
     strip_think_tag,
     think_step,
@@ -94,7 +106,7 @@ def transient(error: TranslationError) -> bool:
         case HttpError(kind="unreachable"):
             return True
 
-        case HttpError(kind="status", status=int(code)):
+        case HttpStatusError(status=int(code)):
             return code == 429 or code >= 500
 
         case _:
@@ -111,7 +123,7 @@ def plan_backoff(base_delay: float, cap: float, attempts: int) -> tuple[float, .
 
 def retry_delay(error: TranslationError, planned: float) -> float:
     match error:
-        case HttpError(retry_after=float(seconds)):
+        case HttpStatusError(retry_after=RetryAfter(seconds=seconds)):
             return max(planned, seconds)
 
         case _:
@@ -120,80 +132,99 @@ def retry_delay(error: TranslationError, planned: float) -> float:
 
 OPENROUTER_HOST: Final = "openrouter.ai"
 
-PROVIDER_NAME_PATTERN: Final = re.compile(
-    r"['\"]provider_name['\"]\s*:\s*['\"]([^'\"]+)['\"]"
-)
-
 
 def is_openrouter(config: Config) -> bool:
     return OPENROUTER_HOST in config.base_url
 
 
-def failed_provider_name(error: TranslationError) -> str | None:
+def failed_provider_name(error: TranslationError) -> ProviderName:
     match error:
-        case HttpError(detail=str(detail)):
-            found = PROVIDER_NAME_PATTERN.search(detail)
-            return found.group(1) if found is not None else None
+        case HttpError(provider_name=provider_name):
+            return provider_name
+
+        case HttpStatusError(provider_name=provider_name):
+            return provider_name
 
         case _:
-            return None
+            return ProviderNotReported()
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class ProviderRouting:
+    parsed: JsonObject
+    ignore: frozenset[str]
+
+
+def parse_provider_routing(
+    payload: JsonObject,
+) -> Result[ProviderRouting, TranslationError]:
+    if "provider" not in payload:
+        return Ok(ProviderRouting(parsed=MappingProxyType({}), ignore=frozenset()))
+
+    raw = payload["provider"]
+    if not is_json_object(raw):
+        return fail_config("provider must be an object")
+
+    if "ignore" not in raw:
+        return Ok(ProviderRouting(parsed=raw, ignore=frozenset()))
+
+    ignored = raw["ignore"]
+    if not is_string_array(ignored):
+        return fail_config("provider.ignore must be a list of provider names")
+
+    return Ok(ProviderRouting(parsed=raw, ignore=frozenset(ignored)))
+
+
+def provider_routing_json(routing: ProviderRouting) -> JsonObject:
+    return {**routing.parsed, "ignore": sorted(routing.ignore)}
 
 
 def with_blocked_providers(
-    config: Config, payload: JsonObject, blocked_providers: frozenset[str]
-) -> JsonObject:
+    config: Config, routing: ProviderRouting, blocked_providers: frozenset[str]
+) -> ProviderRouting:
     if not is_openrouter(config) or not blocked_providers:
-        return payload
+        return routing
 
-    routing = payload.get("provider")
-    existing_routing = (
-        routing if is_json_object(routing) else MappingProxyType[str, JsonValue]({})
-    )
-    ignored = existing_routing.get("ignore")
-    existing_ignored: set[str] = (
-        {name for name in ignored if isinstance(name, str)}
-        if is_json_array(ignored)
-        else set()
-    )
-    return {
-        **payload,
-        "provider": {
-            **existing_routing,
-            "ignore": sorted(existing_ignored | blocked_providers),
-        },
-    }
+    return replace(routing, ignore=routing.ignore | blocked_providers)
 
 
 def block_failing_provider(run_context: Context, failure: TranslationError) -> IO[bool]:
-    provider = failed_provider_name(failure)
-    if provider is None or not is_openrouter(run_context.config):
-        return io_pure(False)
+    match failed_provider_name(failure):
+        case NamedProvider(name=provider) if is_openrouter(run_context.config):
 
-    def add_provider_when_absent(
-        blocked: frozenset[str],
-    ) -> tuple[frozenset[str], bool]:
-        return (blocked | frozenset({provider}), provider not in blocked)
+            def add_provider_when_absent(
+                blocked: frozenset[str],
+            ) -> tuple[frozenset[str], bool]:
+                return (blocked | frozenset({provider}), provider not in blocked)
 
-    def announce_blocked_provider(blocked_a_new_provider: bool) -> IO[bool]:
-        if not blocked_a_new_provider:
+            def announce_blocked_provider(blocked_a_new_provider: bool) -> IO[bool]:
+                if not blocked_a_new_provider:
+                    return io_pure(False)
+
+                return io_and_then(
+                    run_context.console.log_verbose(
+                        f"l2l: openrouter provider {provider} failed; added to the "
+                        "blocklist, retrying without it"
+                    ),
+                    io_pure(True),
+                )
+
+            return io_bind(
+                modify_reference_with(
+                    run_context.provider_blocklist,
+                    add_provider_when_absent,
+                ),
+                announce_blocked_provider,
+            )
+
+        case _:
             return io_pure(False)
 
-        return io_and_then(
-            run_context.console.log_verbose(
-                f"l2l: openrouter provider {provider} failed; added to the blocklist, "
-                "retrying without it"
-            ),
-            io_pure(True),
-        )
 
-    return io_bind(
-        modify_reference_with(
-            run_context.provider_blocklist,
-            add_provider_when_absent,
-        ),
-        announce_blocked_provider,
-    )
-
+USAGE_NOT_REPORTED: Final[Result[ReportedUsage, UsageNotReported]] = Err(
+    UsageNotReported()
+)
 
 ProgressCallback = Callable[[str, int], IO[None]]
 RawLineLogger = Callable[[bytes], IO[None]]
@@ -209,7 +240,7 @@ def build_chat_payload(
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ),
-        **{key: value for key, value in parameters.items() if value is not None},
+        **parameters,
     }
 
 
@@ -218,15 +249,6 @@ TRANSPORT_ERRORS: Final = (OSError, TimeoutError)
 CONNECT_ERROR_CODES: Final = frozenset(
     {1, 3, 5, 6, 7, 35, 51, 58, 60, 61, 64, 66, 77, 83, 90, 96, 200}
 )
-
-
-def curl_error_code(error: pycurl.error) -> int:
-    match error.args:
-        case (int(code), _):
-            return code
-
-        case _:
-            return 0
 
 
 def curl_error_detail(error: pycurl.error) -> str:
@@ -239,27 +261,24 @@ def curl_error_detail(error: pycurl.error) -> str:
 
 
 def curl_failure(error: pycurl.error, kind: HttpKind) -> Err[TranslationError]:
-    resolved = "unreachable" if curl_error_code(error) in CONNECT_ERROR_CODES else kind
-    return fail_http(resolved, curl_error_detail(error))
+    match error.args:
+        case (int(code), _) if code in CONNECT_ERROR_CODES:
+            return fail_http("unreachable", curl_error_detail(error))
+
+        case _:
+            return fail_http(kind, curl_error_detail(error))
 
 
-def environment_value(
-    environment: Mapping[str, str], names: tuple[str, ...]
-) -> Maybe[str]:
-    initial: Maybe[str] = NOTHING
-    return reduce(
-        maybe_or,
-        (maybe_from_optional(environment.get(name) or None) for name in names),
-        initial,
-    )
+def environment_value(environment: Mapping[str, str], names: tuple[str, ...]) -> str:
+    return next((environment[name] for name in names if environment.get(name)), "")
 
 
-def proxy_for(url: str, environment: Mapping[str, str]) -> Maybe[str]:
+def proxy_for(url: str, environment: Mapping[str, str]) -> str:
     scheme = url.split(":", 1)[0].lower() if ":" in url else ""
     return environment_value(environment, (scheme + "_proxy", "all_proxy", "ALL_PROXY"))
 
 
-def noproxy_for(environment: Mapping[str, str]) -> Maybe[str]:
+def noproxy_for(environment: Mapping[str, str]) -> str:
     return environment_value(environment, ("no_proxy", "NO_PROXY"))
 
 
@@ -267,9 +286,15 @@ def unexpected_response(body: object) -> Err[TranslationError]:
     return fail_http("protocol", f"unexpected response shape: {str(body)[:500]}")
 
 
-def extract_message(
-    body: object,
-) -> Result[tuple[JsonObject, JsonValue], TranslationError]:
+@final
+@dataclass(frozen=True, slots=True)
+class ParsedChatBody:
+    content_text: str
+    reasoning: tuple[str, ...]
+    reported_usage: Result[ReportedUsage, UsageNotReported]
+
+
+def parse_chat_body(body: JsonValue) -> Result[ParsedChatBody, TranslationError]:
     if not is_json_object(body):
         return unexpected_response(body)
 
@@ -285,126 +310,284 @@ def extract_message(
     if not is_json_object(message) or "content" not in message:
         return unexpected_response(body)
 
-    return Ok((message, message["content"]))
+    if first_choice.get("finish_reason") == "length":
+        return fail_http("stream", "response truncated: finish_reason=length")
+
+    def content_body(
+        reasoning: tuple[str, ...], content_text: str, thinking_texts: tuple[str, ...]
+    ) -> ParsedChatBody:
+        return ParsedChatBody(
+            content_text=content_text,
+            reasoning=reasoning + thinking_texts,
+            reported_usage=parse_reported_usage(body.get("usage")),
+        )
+
+    def content_reply(
+        reasoning: tuple[str, ...],
+    ) -> Result[ParsedChatBody, TranslationError]:
+        match message["content"]:
+            case str() as text:
+                return Ok(content_body(reasoning, text, ()))
+
+            case list(parts) if is_json_array(parts):
+                return result_map(
+                    collect_content_parts(parts),
+                    lambda split: content_body(reasoning, "".join(split[0]), split[1]),
+                )
+
+            case other:
+                return fail_http(
+                    "protocol", f"unexpected content type: {type(other).__name__}"
+                )
+
+    return result_bind(message_reasoning_texts(message), content_reply)
 
 
-def thinking_entry_text(entry: object) -> str | None:
-    text = entry.get("text") if is_json_object(entry) else None
-    return text if isinstance(text, str) and text else None
+def thinking_entry_text(entry: JsonValue) -> Result[str, TranslationError]:
+    if not is_json_object(entry):
+        return fail_http(
+            "protocol", f"unexpected thinking entry type: {type(entry).__name__}"
+        )
+
+    match entry.get("text"):
+        case str() as text if text:
+            return Ok(text)
+
+        case _:
+            return fail_http("protocol", "thinking entry has no text")
 
 
-def collect_thinking_texts(part: Mapping[str, object]) -> tuple[str, ...]:
+def collect_thinking_texts(
+    part: JsonObject,
+) -> Result[tuple[str, ...], TranslationError]:
     thinking = part.get("thinking")
-    if not is_json_array(thinking):
-        return ()
+    if thinking is None:
+        return Ok(())
 
-    return tuple(
-        entry_text
-        for entry_text in (thinking_entry_text(entry) for entry in thinking)
-        if entry_text is not None
-    )
+    if not is_json_array(thinking):
+        return fail_http(
+            "protocol", f"unexpected thinking type: {type(thinking).__name__}"
+        )
+
+    return result_sequence(map(thinking_entry_text, thinking))
 
 
 def collect_content_parts(
     parts: JsonArray,
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
+) -> Result[tuple[tuple[str, ...], tuple[str, ...]], TranslationError]:
     def step(
-        accumulator: tuple[tuple[str, ...], tuple[str, ...]], part: JsonValue
-    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        texts, thoughts = accumulator
-        if not is_json_object(part):
-            return (*texts, str(part)), thoughts
+        accumulated: Result[tuple[tuple[str, ...], tuple[str, ...]], TranslationError],
+        part: JsonValue,
+    ) -> Result[tuple[tuple[str, ...], tuple[str, ...]], TranslationError]:
+        match accumulated:
+            case Err(_):
+                return accumulated
 
-        if part.get("type") == "thinking":
-            return texts, thoughts + collect_thinking_texts(part)
+            case Ok((texts, thoughts)):
+                if not is_json_object(part):
+                    return fail_http(
+                        "protocol",
+                        f"unexpected content part type: {type(part).__name__}",
+                    )
 
-        text = part.get("text")
-        if isinstance(text, str) and text:
-            return (*texts, text), thoughts
+                if part.get("type") == "thinking":
+                    return result_map(
+                        collect_thinking_texts(part),
+                        lambda found: (texts, thoughts + found),
+                    )
 
-        return accumulator
+                text = part.get("text")
+                if isinstance(text, str) and text:
+                    return Ok(((*texts, text), thoughts))
 
-    initial: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())
+                # Content arrays may carry non-text parts (for example images)
+                # with no usable "text"; they contribute nothing to a text
+                # translation, so they are skipped rather than failing the reply.
+                return Ok((texts, thoughts))
+
+    initial: Result[tuple[tuple[str, ...], tuple[str, ...]], TranslationError] = Ok(
+        ((), ())
+    )
     return reduce(step, parts, initial)
-
-
-def flatten_content_parts(
-    content: JsonValue,
-) -> tuple[JsonValue, tuple[str, ...]]:
-    if not is_json_array(content):
-        return content, ()
-
-    texts, thoughts = collect_content_parts(content)
-    return "".join(texts), thoughts
 
 
 REASONING_KEYS: Final = ("reasoning_content", "reasoning")
 
 
 def reasoning_at(
-    container: Mapping[str, object], clean: Callable[[str], Maybe[str]]
-) -> Maybe[str]:
-    def from_key(key: str) -> Maybe[str]:
-        value = container.get(key)
-        return clean(value) if isinstance(value, str) else NOTHING
+    container: JsonObject, keep: Callable[[str], str]
+) -> Result[str, TranslationError]:
+    def from_key(key: str) -> Result[str, TranslationError]:
+        match container.get(key):
+            case None:
+                return Ok("")
 
-    initial: Maybe[str] = NOTHING
-    return reduce(maybe_or, (from_key(key) for key in REASONING_KEYS), initial)
+            case str() as value:
+                return Ok(keep(value))
+
+            case other:
+                return fail_http(
+                    "protocol", f"unexpected {key} type: {type(other).__name__}"
+                )
+
+    for key in REASONING_KEYS:
+        match from_key(key):
+            case Err(problem):
+                return Err(problem)
+
+            case Ok(text) if text:
+                return Ok(text)
+
+            case Ok(_):
+                continue
+
+    return Ok("")
 
 
-def keep_raw(value: str) -> Maybe[str]:
-    return Just(value) if value else NOTHING
+def keep_raw(value: str) -> str:
+    return value
 
 
-def keep_trimmed(value: str) -> Maybe[str]:
-    return Just(value.rstrip()) if value.strip() else NOTHING
+def keep_trimmed(value: str) -> str:
+    return value.rstrip()
 
 
-def single_text_tuple(text: str) -> tuple[str, ...]:
-    return (text,)
+def message_reasoning_texts(
+    message: JsonObject,
+) -> Result[tuple[str, ...], TranslationError]:
+    return result_map(
+        reasoning_at(message, keep_trimmed),
+        lambda found: (found,) if found else (),
+    )
 
 
-def message_reasoning_texts(message: Mapping[str, object]) -> tuple[str, ...]:
-    found = reasoning_at(message, keep_trimmed)
-    return maybe_either(found, single_text_tuple, tuple)
+def delta_text(
+    delta: JsonObject,
+) -> Result[str, TranslationError]:
+    match delta.get("content"):
+        case None:
+            return Ok("")
+
+        case str() as text:
+            return Ok(text)
+
+        case content if is_json_array(content):
+            return joined_delta_text(content)
+
+        case other:
+            return fail_http(
+                "stream", f"unexpected delta content type: {type(other).__name__}"
+            )
 
 
-def first_choice_field(payload: Mapping[str, object], field: str) -> JsonValue | None:
-    choices = payload.get("choices")
-    if not is_json_array(choices) or not choices:
-        return None
+def joined_delta_text(items: JsonArray) -> Result[str, TranslationError]:
+    def append_text(
+        accumulated: Result[str, TranslationError], item: JsonValue
+    ) -> Result[str, TranslationError]:
+        match accumulated:
+            case Err(_):
+                return accumulated
 
-    first_choice = choices[0]
+            case Ok(joined):
+                if not is_json_object(item):
+                    return fail_http(
+                        "stream",
+                        f"unexpected delta content item type: {type(item).__name__}",
+                    )
+
+                text = item.get("text")
+                if not isinstance(text, str):
+                    return fail_http("stream", "unexpected delta content text type")
+
+                return Ok(joined + text)
+
+    initial: Result[str, TranslationError] = Ok("")
+    return reduce(append_text, items, initial)
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class FinishReason:
+    reason: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class FinishReasonNotReported:
+    pass
+
+
+type FinishReasonValue = FinishReason | FinishReasonNotReported
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class ParsedChunk:
+    finish_reason: FinishReasonValue
+    content_text: str
+    reasoning_text: str
+    reported_usage: Result[ReportedUsage, UsageNotReported]
+
+
+def parsed_first_choice(
+    chunk: JsonObject, first_choice: JsonValue
+) -> Result[ParsedChunk, TranslationError]:
     if not is_json_object(first_choice):
-        return None
+        return fail_http(
+            "stream", f"unexpected choice type: {type(first_choice).__name__}"
+        )
 
-    return first_choice.get(field)
+    raw_delta = first_choice.get("delta")
+    if not is_json_object(raw_delta):
+        return fail_http("stream", f"unexpected delta type: {type(raw_delta).__name__}")
+
+    finish_reason: FinishReasonValue
+    match first_choice.get("finish_reason"):
+        case str() as reason:
+            finish_reason = FinishReason(reason)
+
+        case None:
+            finish_reason = FinishReasonNotReported()
+
+        case other:
+            return fail_http(
+                "stream", f"unexpected finish_reason type: {type(other).__name__}"
+            )
+
+    return result_bind(
+        reasoning_at(raw_delta, keep_raw),
+        lambda reasoning_text: result_map(
+            delta_text(raw_delta),
+            lambda content_text: ParsedChunk(
+                finish_reason=finish_reason,
+                content_text=content_text,
+                reasoning_text=reasoning_text,
+                reported_usage=parse_reported_usage(chunk.get("usage")),
+            ),
+        ),
+    )
 
 
-def parse_chunk_delta(chunk: Mapping[str, object]) -> JsonObject:
-    delta = first_choice_field(chunk, "delta")
-    return delta if is_json_object(delta) else MappingProxyType({})
+def parse_stream_chunk(chunk: JsonObject) -> Result[ParsedChunk, TranslationError]:
+    choices: JsonValue = chunk.get("choices", [])
+    match choices:
+        case list(items) if is_json_array(items) and items:
+            return parsed_first_choice(chunk, items[0])
 
+        case []:
+            return Ok(
+                ParsedChunk(
+                    finish_reason=FinishReasonNotReported(),
+                    content_text="",
+                    reasoning_text="",
+                    reported_usage=parse_reported_usage(chunk.get("usage")),
+                )
+            )
 
-def completion_finish_reason(payload: Mapping[str, object]) -> str | None:
-    found = first_choice_field(payload, "finish_reason")
-    return found if isinstance(found, str) else None
-
-
-def delta_text(delta: Mapping[str, object]) -> str:
-    value = delta.get("content")
-    if isinstance(value, str):
-        return value
-
-    if not is_object_list(value):
-        return ""
-
-    return "".join(choice_delta_text(item) for item in value if is_object_table(item))
-
-
-def choice_delta_text(delta: Mapping[object, object]) -> str:
-    text = delta.get("text", "")
-    return text if isinstance(text, str) else ""
+        case other:
+            return fail_http(
+                "stream", f"unexpected choices type: {type(other).__name__}"
+            )
 
 
 @final
@@ -417,66 +600,107 @@ class ProgressUpdate:
 
 @final
 @dataclass(frozen=True, slots=True)
+class StreamOpen:
+    pass
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class StreamCompleted:
+    finish_reason: FinishReasonValue
+
+
+type StreamOutcome = StreamOpen | StreamCompleted
+
+
+@final
+@dataclass(frozen=True, slots=True)
 class StreamState:
-    reasoning: Cons[str] | None = None
-    contents: Cons[str] | None = None
-    reported_usage: Mapping[str, JsonValue] | None = None
+    reasoning: ConsList[str] = ()
+    contents: ConsList[str] = ()
+    reported_usage: Result[ReportedUsage, UsageNotReported] = USAGE_NOT_REPORTED
     chunk_count: int = 0
     content_started: bool = False
-    think: ThinkState = field(default_factory=ThinkState)
+    think: ThinkingState = field(default_factory=SeekingOpeningTag)
     sse: SseState = field(default_factory=SseState)
-    finish_reason: str | None = None
-    completed: bool = False
-    progress_update: ProgressUpdate | None = None
+    outcome: StreamOutcome = StreamOpen()
+    progress_update: tuple[ProgressUpdate, ...] = ()
+
+
+def stream_outcome_after_finish_reason(
+    outcome: StreamOutcome, finish_reason: FinishReasonValue
+) -> StreamOutcome:
+    match finish_reason:
+        case FinishReasonNotReported():
+            return outcome
+
+        case FinishReason():
+            return StreamCompleted(finish_reason)
+
+
+def stream_outcome_after_done(outcome: StreamOutcome) -> StreamOutcome:
+    match outcome:
+        case StreamCompleted():
+            return outcome
+
+        case StreamOpen():
+            return StreamCompleted(FinishReasonNotReported())
 
 
 def stream_text(state: StreamState) -> str:
-    visible_held_text = (
-        state.think.buffered_text
-        if state.think.scanning_opening_tag and not state.think.inside_reasoning
-        else ""
-    )
+    match state.think:
+        case SeekingOpeningTag(buffered_text):
+            visible_held_text = buffered_text
+
+        case _:
+            visible_held_text = ""
+
     return "".join(cons_to_tuple(state.contents)) + visible_held_text
 
 
 def stream_step(
-    state: StreamState, chunk: JsonObject
+    state: StreamState, chunk: ParsedChunk
 ) -> Result[StreamState, TranslationError]:
-    finish_reason = completion_finish_reason(chunk)
-    usage_report = chunk.get("usage")
     reported_usage = (
-        MappingProxyType(usage_report)
-        if isinstance(usage_report, dict)
+        chunk.reported_usage
+        if isinstance(chunk.reported_usage, Ok)
         else state.reported_usage
     )
-    delta = parse_chunk_delta(chunk)
-    reasoning_found = reasoning_at(delta, keep_raw)
-    text = delta_text(delta)
-    if isinstance(reasoning_found, Nothing) and not text:
+    if not chunk.reasoning_text and not chunk.content_text:
         return Ok(
             replace(
                 state,
                 reported_usage=reported_usage,
-                finish_reason=finish_reason or state.finish_reason,
-                progress_update=None,
+                outcome=stream_outcome_after_finish_reason(
+                    state.outcome, chunk.finish_reason
+                ),
+                progress_update=(),
             )
         )
 
     think_state, thinking, visible = (
-        think_step(state.think, text) if text else (state.think, False, "")
+        think_step(state.think, chunk.content_text)
+        if chunk.content_text
+        else (state.think, False, "")
     )
-    reasoning_texts: tuple[str, ...] = maybe_either(
-        reasoning_found, single_text_tuple, tuple
+    reasoning_texts: tuple[str, ...] = (
+        (chunk.reasoning_text,) if chunk.reasoning_text else ()
     )
     thinking_progress = 1 if reasoning_texts and not state.content_started else 0
-    text_progress = 1 if text else 0
-    progress_update: ProgressUpdate | None = None
+    text_progress = 1 if chunk.content_text else 0
+    progress_update: tuple[ProgressUpdate, ...] = ()
     if thinking_progress or text_progress:
-        label = ("Thinking" if thinking else "Working") if text else "Thinking"
-        progress_update = ProgressUpdate(
-            label,
-            thinking_progress + text_progress,
-            "".join(reasoning_texts),
+        label = (
+            ("Thinking" if thinking else "Working")
+            if chunk.content_text
+            else "Thinking"
+        )
+        progress_update = (
+            ProgressUpdate(
+                label,
+                thinking_progress + text_progress,
+                "".join(reasoning_texts),
+            ),
         )
 
     return Ok(
@@ -486,9 +710,11 @@ def stream_step(
             contents=cons(visible, state.contents) if visible else state.contents,
             reported_usage=reported_usage,
             chunk_count=state.chunk_count + thinking_progress + text_progress,
-            content_started=state.content_started or bool(text),
+            content_started=state.content_started or bool(chunk.content_text),
             think=think_state,
-            finish_reason=finish_reason or state.finish_reason,
+            outcome=stream_outcome_after_finish_reason(
+                state.outcome, chunk.finish_reason
+            ),
             progress_update=progress_update,
         )
     )
@@ -497,38 +723,47 @@ def stream_step(
 def ingest_raw_line(
     state: StreamState, raw_line: bytes
 ) -> Result[StreamState, TranslationError]:
-    sse, frame = sse_step(state.sse, raw_line)
+    sse, frames = sse_step(state.sse, raw_line)
     updated = state if sse == state.sse else replace(state, sse=sse)
-    match frame:
-        case None:
-            return Ok(replace(updated, progress_update=None))
+    match frames:
+        case (SseDone(),):
+            return Ok(
+                replace(
+                    updated,
+                    outcome=stream_outcome_after_done(updated.outcome),
+                    progress_update=(),
+                )
+            )
 
-        case SseDone():
-            return Ok(replace(updated, completed=True, progress_update=None))
+        case (SseMalformed() as malformed,):
+            return fail_http("stream", f"malformed SSE data: {malformed.data[:200]!r}")
 
-        case SseMalformed():
-            return fail_http("stream", f"malformed SSE data: {frame.data[:200]!r}")
+        case (SseEvent() as event,):
+            error_payload = event.payload.get("error")
+            if is_json_object(error_payload):
+                return fail_http("stream", str(error_payload)[:500])
 
-        case SseEvent():
-            if isinstance(frame.payload.get("error"), dict):
-                return fail_http("stream", str(frame.payload["error"])[:500])
-
-            return stream_step(updated, frame.payload)
+            return result_bind(
+                parse_stream_chunk(event.payload),
+                lambda chunk: stream_step(updated, chunk),
+            )
 
         case _:
-            assert_never(frame)
+            return Ok(replace(updated, progress_update=()))
 
 
 def require_completed_stream(
     state: StreamState,
 ) -> Result[StreamState, TranslationError]:
-    if state.finish_reason == "length":
-        return fail_http("stream", "response truncated: finish_reason=length")
+    match state.outcome:
+        case StreamCompleted(FinishReason("length")):
+            return fail_http("stream", "response truncated: finish_reason=length")
 
-    if not (state.completed or state.finish_reason is not None):
-        return fail_http("stream", "stream ended without a completion event")
+        case StreamCompleted():
+            return Ok(state)
 
-    return Ok(state)
+        case StreamOpen():
+            return fail_http("stream", "stream ended without a completion event")
 
 
 @final
@@ -536,49 +771,57 @@ def require_completed_stream(
 class ChatReply:
     content: str
     reasoning: tuple[str, ...] = ()
-    reported_usage: Mapping[str, JsonValue] | None = None
+    reported_usage: Result[ReportedUsage, UsageNotReported] = USAGE_NOT_REPORTED
     chunk_count: int = 0
     reasoning_shown: bool = False
 
 
-def plain_reply(body: object) -> Result[ChatReply, TranslationError]:
-    if not is_json_object(body):
-        return unexpected_response(body)
-
-    message_result = extract_message(body)
-    if isinstance(message_result, Err):
-        return message_result
-
-    if completion_finish_reason(body) == "length":
-        return fail_http("stream", "response truncated: finish_reason=length")
-
-    message, content = message_result.value
-    texts, thoughts = flatten_content_parts(content)
-    if not isinstance(texts, str):
-        return fail_http("protocol", f"unexpected content type: {type(texts).__name__}")
-
-    usage_report = body.get("usage")
-    reported_usage = (
-        MappingProxyType(usage_report) if is_json_object(usage_report) else None
-    )
-    return Ok(
-        ChatReply(
-            content=texts,
-            reasoning=message_reasoning_texts(message) + thoughts,
-            reported_usage=reported_usage,
+def plain_reply(body: JsonValue) -> Result[ChatReply, TranslationError]:
+    def reply_from(parsed: ParsedChatBody) -> Result[ChatReply, TranslationError]:
+        return Ok(
+            ChatReply(
+                content=parsed.content_text,
+                reasoning=parsed.reasoning,
+                reported_usage=parsed.reported_usage,
+            )
         )
-    )
+
+    return result_bind(parse_chat_body(body), reply_from)
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class AcceptHeader:
+    value: str
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class DefaultAccept:
+    pass
+
+
+type Accept = AcceptHeader | DefaultAccept
+DEFAULT_ACCEPT: Final[Accept] = DefaultAccept()
 
 
 def http_request(
-    config: Config, payload: JsonObject, accept: str | None = None
+    config: Config, payload: JsonObject, accept: Accept = DEFAULT_ACCEPT
 ) -> HttpRequest:
+    accept_headers: Mapping[str, str] = {}
+    match accept:
+        case DefaultAccept():
+            pass
+
+        case AcceptHeader(value):
+            accept_headers = {"Accept": value}
+
     headers = MappingProxyType(
         {
             "Content-Type": "application/json",
             "Authorization": "Bearer " + config.api_key,
             "User-Agent": "l2l/" + __version__,
-            **({"Accept": accept} if accept else {}),
+            **accept_headers,
         }
     )
 
@@ -589,27 +832,25 @@ def http_request(
     )
 
 
-def nonnegative_seconds(seconds: float) -> float:
-    return max(seconds, 0.0)
+def retry_after_seconds(raw: str) -> RetryAfterValue:
+    def reported_seconds(seconds: float) -> RetryAfterValue:
+        return RetryAfter(seconds) if seconds >= 0.0 else RetryAfterNotReported()
+
+    return result_either(
+        parse_float(raw), reported_seconds, lambda _problem: RetryAfterNotReported()
+    )
 
 
-def retry_after_seconds(raw: str | None) -> Maybe[float]:
-    if raw is None:
-        return NOTHING
-
-    return maybe_map(parse_float(raw), nonnegative_seconds)
-
-
-def retry_after_header(lines: tuple[bytes, ...]) -> Maybe[float]:
+def retry_after_header(lines: tuple[bytes, ...]) -> RetryAfterValue:
     def matching(line: bytes) -> bool:
         return line.lower().startswith(b"retry-after:")
 
     found = next((line for line in lines if matching(line)), None)
     if found is None:
-        return NOTHING
+        return RetryAfterNotReported()
 
     raw = found.split(b":", 1)[1].decode("ascii", "replace").strip()
-    return retry_after_seconds(raw or None)
+    return retry_after_seconds(raw)
 
 
 def is_status_line(line: bytes) -> bool:
@@ -666,12 +907,12 @@ def configure_curl(
     curl.setopt(pycurl.HEADERFUNCTION, on_header)
 
     proxy = proxy_for(request.url, environment)
-    if isinstance(proxy, Just):
-        curl.setopt(pycurl.PROXY, proxy.value)
+    if proxy:
+        curl.setopt(pycurl.PROXY, proxy)
 
     noproxy = noproxy_for(environment)
-    if isinstance(noproxy, Just):
-        curl.setopt(pycurl.NOPROXY, noproxy.value)
+    if noproxy:
+        curl.setopt(pycurl.NOPROXY, noproxy)
 
 
 @final
@@ -682,19 +923,33 @@ class ResponseTaps:
     on_header: Callable[[bytes], None]
 
 
-def response_taps() -> ResponseTaps:
-    chunks: Reference[tuple[bytes, ...]] = Reference(())
-    header_lines: Reference[tuple[bytes, ...]] = Reference(())
-    reset_body = reference_write_when(is_status_line, chunks, ())
-    reset_headers = reference_write_when(is_status_line, header_lines, ())
-    collect_header = reference_collector(append_bytes, header_lines)
+def response_taps() -> IO[ResponseTaps]:
+    no_chunks: Final[tuple[bytes, ...]] = ()
 
-    def on_header(line: bytes) -> None:
-        reset_body(line)
-        reset_headers(line)
-        collect_header(line)
+    def with_chunks(
+        chunks: Reference[tuple[bytes, ...]],
+    ) -> IO[ResponseTaps]:
+        def with_header_lines(
+            header_lines: Reference[tuple[bytes, ...]],
+        ) -> IO[ResponseTaps]:
+            reset_body = reference_write_when(is_status_line, chunks, ())
+            reset_headers = reference_write_when(is_status_line, header_lines, ())
+            collect_header = reference_collector(append_bytes, header_lines)
 
-    return ResponseTaps(chunks=chunks, header_lines=header_lines, on_header=on_header)
+            def on_header(line: bytes) -> None:
+                reset_body(line)
+                reset_headers(line)
+                collect_header(line)
+
+            return io_pure(
+                ResponseTaps(
+                    chunks=chunks, header_lines=header_lines, on_header=on_header
+                )
+            )
+
+        return io_bind(new_reference(no_chunks), with_header_lines)
+
+    return io_bind(new_reference(no_chunks), with_chunks)
 
 
 def curl_transfer(
@@ -715,11 +970,12 @@ def curl_transfer(
 def status_failure(
     code: int, collected: tuple[bytes, ...], headers: tuple[bytes, ...]
 ) -> Err[TranslationError]:
-    return fail_http(
-        "status",
-        b"".join(collected).decode("utf-8", "replace")[:500],
+    detail = b"".join(collected).decode("utf-8", "replace")[:500]
+    return fail_http_status(
+        detail,
         code,
-        maybe_to_optional(retry_after_header(headers)),
+        retry_after_header(headers),
+        unsupported_stream_options="stream_options" in detail,
     )
 
 
@@ -732,101 +988,125 @@ class CurlResponse:
     new_curl: Callable[[], CurlHandle] = pycurl.Curl
 
     def body(self) -> IO[Result[bytes, TranslationError]]:
-        taps = response_taps()
-        curl = self.new_curl()
-        configure_curl(
-            self.request,
-            self.timeout,
-            self.environment,
-            curl,
-            on_chunk=reference_collector(append_bytes, taps.chunks),
-            on_header=taps.on_header,
-        )
-
-        def finish(code: int) -> IO[Result[bytes, TranslationError]]:
-            def decide(
-                parts: tuple[tuple[bytes, ...], tuple[bytes, ...]],
-            ) -> Result[bytes, TranslationError]:
-                collected, headers = parts
-                if code >= 400:
-                    return status_failure(code, collected, headers)
-
-                return Ok(b"".join(collected))
-
-            return io_map(
-                io_pair(read_reference(taps.chunks), read_reference(taps.header_lines)),
-                decide,
+        def with_taps(taps: ResponseTaps) -> IO[Result[bytes, TranslationError]]:
+            curl = self.new_curl()
+            configure_curl(
+                self.request,
+                self.timeout,
+                self.environment,
+                curl,
+                on_chunk=reference_collector(append_bytes, taps.chunks),
+                on_header=taps.on_header,
             )
 
-        return io_result_bind(curl_transfer(curl, "unreachable"), finish)
+            def finish(code: int) -> IO[Result[bytes, TranslationError]]:
+                def decide(
+                    parts: tuple[tuple[bytes, ...], tuple[bytes, ...]],
+                ) -> Result[bytes, TranslationError]:
+                    collected, headers = parts
+                    if code >= 400:
+                        return status_failure(code, collected, headers)
+
+                    return Ok(b"".join(collected))
+
+                return io_map(
+                    io_pair(
+                        read_reference(taps.chunks),
+                        read_reference(taps.header_lines),
+                    ),
+                    decide,
+                )
+
+            return io_result_bind(curl_transfer(curl, "unreachable"), finish)
+
+        return io_bind(response_taps(), with_taps)
 
     def consume[S](
         self,
         step: Callable[[S, bytes], IO[Result[S, TranslationError]]],
         initial: Result[S, TranslationError],
     ) -> IO[Result[S, TranslationError]]:
-        state: Reference[Result[S, TranslationError]] = Reference(initial)
-        remainder: Reference[bytes] = Reference(b"")
-        error_active: Reference[bool] = Reference(False)
-        taps = response_taps()
-        gated = reference_gate(error_active, fold_io_push(step, state))
-        feed = line_push(gated, remainder)
-        collect = reference_collector(append_bytes, taps.chunks)
-        arm = reference_write_when(is_error_status_line, error_active, True)
-        curl = self.new_curl()
+        def with_taps(taps: ResponseTaps) -> IO[Result[S, TranslationError]]:
+            def with_state(
+                state: Reference[Result[S, TranslationError]],
+            ) -> IO[Result[S, TranslationError]]:
+                def with_remainder(
+                    remainder: Reference[bytes],
+                ) -> IO[Result[S, TranslationError]]:
+                    def with_error_active(
+                        error_active: Reference[bool],
+                    ) -> IO[Result[S, TranslationError]]:
+                        gated = reference_gate(error_active, fold_io_push(step, state))
+                        feed = line_push(gated, remainder)
+                        collect = reference_collector(append_bytes, taps.chunks)
+                        arm = reference_write_when(
+                            is_error_status_line, error_active, True
+                        )
+                        curl = self.new_curl()
 
-        def on_chunk(chunk: bytes) -> None:
-            collect(chunk)
-            feed(chunk)
+                        def on_chunk(chunk: bytes) -> None:
+                            collect(chunk)
+                            feed(chunk)
 
-        def on_header(line: bytes) -> None:
-            taps.on_header(line)
-            arm(line)
+                        def on_header(line: bytes) -> None:
+                            taps.on_header(line)
+                            arm(line)
 
-        configure_curl(
-            self.request,
-            self.timeout,
-            self.environment,
-            curl,
-            on_chunk=on_chunk,
-            on_header=on_header,
-        )
+                        configure_curl(
+                            self.request,
+                            self.timeout,
+                            self.environment,
+                            curl,
+                            on_chunk=on_chunk,
+                            on_header=on_header,
+                        )
 
-        def emit_remainder(remaining: bytes) -> None:
-            if remaining:
-                gated(remaining)
+                        def emit_remainder(remaining: bytes) -> None:
+                            if remaining:
+                                gated(remaining)
 
-        def finish(code: int) -> IO[Result[S, TranslationError]]:
-            def decide(
-                parts: tuple[
-                    Result[S, TranslationError],
-                    tuple[tuple[bytes, ...], tuple[bytes, ...]],
-                ],
-            ) -> Result[S, TranslationError]:
-                outcome, rest = parts
-                collected, headers = rest
-                if code >= 400:
-                    return status_failure(code, collected, headers)
+                        def finish(code: int) -> IO[Result[S, TranslationError]]:
+                            def decide(
+                                parts: tuple[
+                                    Result[S, TranslationError],
+                                    tuple[tuple[bytes, ...], tuple[bytes, ...]],
+                                ],
+                            ) -> Result[S, TranslationError]:
+                                outcome, rest = parts
+                                collected, headers = rest
+                                if code >= 400:
+                                    return status_failure(code, collected, headers)
 
-                return outcome
+                                return outcome
 
-            def drained(_: None) -> IO[Result[S, TranslationError]]:
-                return io_map(
-                    io_pair(
-                        read_reference(state),
-                        io_pair(
-                            read_reference(taps.chunks),
-                            read_reference(taps.header_lines),
-                        ),
-                    ),
-                    decide,
-                )
+                            def drained(_: None) -> IO[Result[S, TranslationError]]:
+                                return io_map(
+                                    io_pair(
+                                        read_reference(state),
+                                        io_pair(
+                                            read_reference(taps.chunks),
+                                            read_reference(taps.header_lines),
+                                        ),
+                                    ),
+                                    decide,
+                                )
 
-            return io_and_then(
-                io_map(read_reference(remainder), emit_remainder), drained(None)
-            )
+                            return io_and_then(
+                                io_map(read_reference(remainder), emit_remainder),
+                                drained(None),
+                            )
 
-        return io_result_bind(curl_transfer(curl, "interrupted"), finish)
+                        return io_result_bind(
+                            curl_transfer(curl, "interrupted"), finish
+                        )
+
+                    return io_bind(new_reference(False), with_error_active)
+
+                return io_bind(new_reference(b""), with_remainder)
+
+            return io_bind(new_reference(initial), with_state)
+
+        return io_bind(response_taps(), with_taps)
 
 
 def curl_open(
@@ -856,55 +1136,37 @@ def with_retries[T](
         run_context.settings.retry_attempts,
     )
 
-    def attempt_at(
-        index: int, blocked_provider_retries: int
-    ) -> IO[Result[T, TranslationError]]:
-        def decide(
-            outcome: Result[T, TranslationError],
-        ) -> IO[Result[T, TranslationError]]:
-            if isinstance(outcome, Ok):
-                return io_result(outcome)
+    def run() -> Result[T, TranslationError]:
+        outcome = retryable_action().run()
+        index = 0
+        blocked_provider_retries = 0
+        attempts = len(delays) + run_context.settings.provider_block_attempts + 1
+        for _ in range(attempts):
+            if isinstance(outcome, Ok) or not transient(outcome.error):
+                return outcome
 
             failure = outcome.error
-            if not transient(failure):
-                return io_result(outcome)
-
-            def proceed_after_blocking(
-                blocked_a_new_provider: bool,
-            ) -> IO[Result[T, TranslationError]]:
-                if (
-                    blocked_a_new_provider
-                    and blocked_provider_retries
-                    < run_context.settings.provider_block_attempts
-                ):
-                    return attempt_at(index, blocked_provider_retries + 1)
-
+            blocked_a_new_provider = block_failing_provider(run_context, failure).run()
+            if (
+                blocked_a_new_provider
+                and blocked_provider_retries
+                < run_context.settings.provider_block_attempts
+            ):
+                blocked_provider_retries += 1
+            else:
                 if index >= len(delays):
-                    return io_result(outcome)
+                    return outcome
 
                 wait = retry_delay(failure, delays[index])
+                verbose_retry_log(run_context, index + 1, len(delays), wait).run()
+                run_context.sleep(wait).run()
+                index += 1
 
-                def sleep_then_retry(
-                    _: None,
-                ) -> IO[Result[T, TranslationError]]:
-                    return io_and_then(
-                        IO(lambda: run_context.sleep(wait)),
-                        attempt_at(index + 1, blocked_provider_retries),
-                    )
+            outcome = retryable_action().run()
 
-                return io_bind(
-                    verbose_retry_log(run_context, index + 1, len(delays), wait),
-                    sleep_then_retry,
-                )
+        return outcome
 
-            return io_bind(
-                block_failing_provider(run_context, failure),
-                proceed_after_blocking,
-            )
-
-        return io_bind(retryable_action(), decide)
-
-    return attempt_at(0, 0)
+    return IO(run)
 
 
 def parse_json_body(
@@ -915,10 +1177,14 @@ def parse_json_body(
 
     try:
         text = body_result.value.decode("utf-8")
-        loaded: JsonValue = json.loads(text)
-        return Ok((text, loaded))
+        loaded = json.loads(text)
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
         return fail_http("protocol", f"invalid JSON response: {error}")
+
+    if not is_json_value(loaded):
+        return fail_http("protocol", "response body must contain only JSON values")
+
+    return Ok((text, loaded))
 
 
 def read_failure(error: Exception) -> Result[tuple[str, JsonValue], TranslationError]:
@@ -989,7 +1255,11 @@ def http_stream(
             log_request(run_context.log, body, label),
             IO(
                 lambda: run_context.open_http(
-                    http_request(run_context.config, body, accept="text/event-stream"),
+                    http_request(
+                        run_context.config,
+                        body,
+                        accept=AcceptHeader("text/event-stream"),
+                    ),
                     run_context.config.timeout,
                 )
             ),
@@ -1016,18 +1286,21 @@ def http_stream(
     def decide(
         outcome: Result[StreamState, TranslationError],
     ) -> IO[Result[StreamState, TranslationError]]:
-        if (
-            not isinstance(outcome, Err)
-            or "stream_options" not in payload
-            or not (isinstance(outcome.error, HttpError))
-            or "stream_options" not in outcome.error.detail
-        ):
-            return io_result(outcome)
+        match outcome:
+            case Err(HttpStatusError(unsupported_stream_options=True)) if (
+                "stream_options" in payload
+            ):
+                return open_stream_and_respond(
+                    {
+                        key: value
+                        for key, value in payload.items()
+                        if key != "stream_options"
+                    },
+                    "REQUEST (stream, retry)",
+                )
 
-        return open_stream_and_respond(
-            {key: value for key, value in payload.items() if key != "stream_options"},
-            "REQUEST (stream, retry)",
-        )
+            case _:
+                return io_result(outcome)
 
     return io_bind(open_stream_and_respond(payload, "REQUEST (stream)"), decide)
 
@@ -1035,8 +1308,8 @@ def http_stream(
 def drive_stream(
     response: HttpStreamResponse,
     on_progress: ProgressCallback,
-    on_raw_line: RawLineLogger | None = None,
-    on_reasoning: ReasoningLogger | None = None,
+    on_raw_line: RawLineLogger,
+    on_reasoning: ReasoningLogger,
 ) -> IO[Result[StreamState, TranslationError]]:
     def advance(
         state: StreamState, raw_line: bytes
@@ -1047,27 +1320,29 @@ def drive_stream(
             if isinstance(outcome, Err):
                 return io_result(outcome)
 
-            request = outcome.value.progress_update
-            if request is None:
-                return io_result(outcome)
+            match outcome.value.progress_update:
+                case (request, *_):
 
-            def after_reasoning(
-                _: None,
-            ) -> IO[Result[StreamState, TranslationError]]:
-                return io_and_then(
-                    on_progress(request.label, request.count), io_result(outcome)
-                )
+                    def after_reasoning(
+                        _: None,
+                    ) -> IO[Result[StreamState, TranslationError]]:
+                        return io_and_then(
+                            on_progress(request.label, request.count),
+                            io_result(outcome),
+                        )
 
-            if on_reasoning is None or not request.reasoning:
-                return after_reasoning(None)
+                    if not request.reasoning:
+                        return after_reasoning(None)
 
-            return io_bind(on_reasoning(request.reasoning), after_reasoning)
+                    return io_bind(on_reasoning(request.reasoning), after_reasoning)
+
+                case _:
+                    return io_result(outcome)
 
         def after_log(_: None) -> IO[Result[StreamState, TranslationError]]:
             return io_bind(io_result(ingest_raw_line(state, raw_line)), notify)
 
-        logged = io_pure(None) if on_raw_line is None else on_raw_line(raw_line)
-        return io_bind(logged, after_log)
+        return io_bind(on_raw_line(raw_line), after_log)
 
     def flush(
         outcome: Result[StreamState, TranslationError],
@@ -1140,6 +1415,33 @@ def log_all(console: Console, messages: tuple[str, ...]) -> IO[None]:
     return io_map(fold_io(messages, step, Ok(())), ignore_outcome)
 
 
+def parse_stream_flag(payload: JsonObject) -> Result[bool, TranslationError]:
+    if "stream" not in payload:
+        return Ok(True)
+
+    match payload["stream"]:
+        case bool(stream_flag):
+            return Ok(stream_flag)
+
+        case other:
+            return fail_config(f"stream must be a boolean, not {type(other).__name__}")
+
+
+EMPTY_RESPONSE_FORMAT: Final[Mapping[str, JsonValue]] = MappingProxyType({})
+
+
+def ignore_raw_line(raw_line: bytes) -> IO[None]:
+    return io_pure(None)
+
+
+def ignore_reasoning(text: str) -> IO[None]:
+    return io_pure(None)
+
+
+def ignore_exhausted_repair(reply: str, problem: str) -> IO[None]:
+    return io_pure(None)
+
+
 def chat(
     run_context: Context,
     system: str,
@@ -1148,27 +1450,46 @@ def chat(
     parameters: Mapping[str, JsonValue],
     usage: Usage,
     *,
-    response_format: Mapping[str, JsonValue] | None = None,
+    response_format: Mapping[str, JsonValue] = EMPTY_RESPONSE_FORMAT,
 ) -> IO[Result[Translated, TranslationError]]:
     estimated = estimate_tokens(system) + estimate_tokens(user)
     if estimated > run_context.config.maximum_tokens:
         return io_result(fail_budget(estimated, run_context.config.maximum_tokens))
 
     payload = build_chat_payload(model, system, user, parameters)
-    if response_format is not None:
+    if response_format:
         payload = {**payload, "response_format": dict(response_format)}
 
+    stream_flag = parse_stream_flag(payload)
+    if isinstance(stream_flag, Err):
+        return io_result(Err(stream_flag.error))
+
+    stream_requested = stream_flag.value
+
+    routing_result = parse_provider_routing(payload)
+    if isinstance(routing_result, Err):
+        return io_result(Err(routing_result.error))
+
+    provider_routing = routing_result.value
+
     def request_reply() -> IO[Result[ChatReply, TranslationError]]:
+        def scoped_payload(blocked_providers: frozenset[str]) -> JsonObject:
+            routing = with_blocked_providers(
+                run_context.config, provider_routing, blocked_providers
+            )
+            if routing.ignore == provider_routing.ignore:
+                return payload
+
+            return {**payload, "provider": provider_routing_json(routing)}
+
         def reply_with_blocklist(
             blocked_providers: frozenset[str],
         ) -> IO[Result[ChatReply, TranslationError]]:
-            scoped_payload = with_blocked_providers(
-                run_context.config, payload, blocked_providers
-            )
+            request_payload = scoped_payload(blocked_providers)
             return (
-                streamed_call(run_context, scoped_payload)
-                if scoped_payload.get("stream", True)
-                else plain_call(run_context, scoped_payload)
+                streamed_call(run_context, request_payload)
+                if stream_requested
+                else plain_call(run_context, request_payload)
             )
 
         return io_bind(
@@ -1233,35 +1554,29 @@ def plain_call(
 class RepairOutcome:
     text: str
     usage: Usage
-    validated: bool
-    problem: str | None = None
+    verdict: OutputVerdict
 
 
 @final
 @dataclass(frozen=True, slots=True)
 class RepairPolicy:
-    validate: Callable[[str], Maybe[str]]
+    validate: Callable[[str], OutputVerdict]
     build_retry_user: Callable[[str, str], str]
     maximum_repairs: int
     on_repair: Callable[[int, str], IO[None]]
-    on_exhausted: Callable[[str, str], IO[None]] | None = None
+    on_exhausted: Callable[[str, str], IO[None]]
 
 
 def exhausted_repair(
     policy: RepairPolicy, reply: Translated, problem: str
 ) -> IO[Result[RepairOutcome, TranslationError]]:
-    announce = (
-        policy.on_exhausted(reply.text, problem)
-        if policy.on_exhausted is not None
-        else io_pure(None)
-    )
+    announce = policy.on_exhausted(reply.text, problem)
 
     unvalidated_outcome: Result[RepairOutcome, TranslationError] = Ok(
         RepairOutcome(
             text=reply.text,
             usage=reply.usage,
-            validated=False,
-            problem=problem,
+            verdict=UnvalidatedOutput(problem),
         )
     )
     return io_and_then(announce, io_result(unvalidated_outcome))
@@ -1275,65 +1590,60 @@ def repaired_call(
     initial_user: str,
     policy: RepairPolicy,
 ) -> Callable[[Usage], IO[Result[RepairOutcome, TranslationError]]]:
-    def request_and_repair_reply(
-        user: str, failed: int, usage: Usage
-    ) -> IO[Result[RepairOutcome, TranslationError]]:
-        def assessed(
-            reply_result: Result[Translated, TranslationError],
-        ) -> IO[Result[RepairOutcome, TranslationError]]:
-            if isinstance(reply_result, Err):
-                return io_result(reply_result)
-
-            reply = reply_result.value
-            problem = policy.validate(reply.text)
-            if isinstance(problem, Nothing):
-                return io_result(
-                    Ok(
-                        RepairOutcome(
-                            text=reply.text,
-                            usage=reply.usage,
-                            validated=True,
-                            problem=None,
-                        )
-                    )
-                )
-
-            if failed > policy.maximum_repairs:
-                return exhausted_repair(policy, reply, problem.value)
-
-            def continued(_: None) -> IO[Result[RepairOutcome, TranslationError]]:
-                return request_and_repair_reply(
-                    policy.build_retry_user(reply.text, problem.value),
-                    failed + 1,
-                    reply.usage,
-                )
-
-            return io_bind(policy.on_repair(failed, problem.value), continued)
-
-        return io_bind(
-            chat(run_context, instruction, user, model, parameters, usage), assessed
-        )
-
     def request_initial_repair(
         usage: Usage,
     ) -> IO[Result[RepairOutcome, TranslationError]]:
-        return request_and_repair_reply(initial_user, 1, usage)
+        def run() -> Result[RepairOutcome, TranslationError]:
+            user = initial_user
+            request_usage = usage
+            for failed in count(1):
+                reply_result = chat(
+                    run_context, instruction, user, model, parameters, request_usage
+                ).run()
+                if isinstance(reply_result, Err):
+                    return reply_result
+
+                reply = reply_result.value
+                match policy.validate(reply.text):
+                    case ValidatedOutput():
+                        return Ok(
+                            RepairOutcome(
+                                text=reply.text,
+                                usage=reply.usage,
+                                verdict=VALIDATED_OUTPUT,
+                            )
+                        )
+
+                    case UnvalidatedOutput(problem=problem):
+                        if failed > policy.maximum_repairs:
+                            return exhausted_repair(policy, reply, problem).run()
+
+                        policy.on_repair(failed, problem).run()
+                        user = policy.build_retry_user(reply.text, problem)
+                        request_usage = reply.usage
+
+            # count(1) never ends; reached only if the checker cannot prove
+            # the loop body returns on every iteration
+            raise AssertionError
+
+        return IO(run)
 
     return request_initial_repair
 
 
 def reply_usage(usage: Usage, reply: ChatReply, estimated: int) -> Usage:
-    reported_usage = reply.reported_usage
-    if reported_usage:
-        return add_usage(usage, reported_usage)
+    match reply.reported_usage:
+        case Ok(reported):
+            return add_usage(usage, reported)
 
-    return add_usage(
-        usage,
-        {
-            "prompt_tokens": estimated,
-            "completion_tokens": reply.chunk_count,
-        },
-    )
+        case Err(_):
+            return add_usage(
+                usage,
+                ReportedUsage(
+                    prompt_tokens=estimated,
+                    completion_tokens=reply.chunk_count,
+                ),
+            )
 
 
 def conclude_chat(
@@ -1347,7 +1657,7 @@ def conclude_chat(
 
     reply = reply_result.value
     content, think_text = strip_think_tag(reply.content)
-    think_texts: tuple[str, ...] = maybe_either(think_text, single_text_tuple, tuple)
+    think_texts: tuple[str, ...] = (think_text,) if think_text.strip() else ()
 
     def conclude(verbose: bool) -> IO[Result[Translated, TranslationError]]:
         messages = (
