@@ -681,7 +681,7 @@ def cache_path(cache_directory: str, key: str) -> str:
     return os.path.join(cache_directory, key + ".txt")
 
 
-CACHE_SALT_VERSION: Final = "6"
+CACHE_SALT_VERSION: Final = "7"
 
 
 EMPTY_CACHE_OVERRIDES: Final[Mapping[str, JsonValue]] = MappingProxyType({})

@@ -368,7 +368,7 @@ def api_setup_lines(config: Config) -> tuple[str, ...]:
 def prompt_label(pass_definition: PassDefinition) -> str:
     match pass_definition.prompt_role:
         case "custom":
-            return "legacy instruction"
+            return "custom instruction"
 
         case prompt_role:
             return f"built-in role={prompt_role}"

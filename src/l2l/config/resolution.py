@@ -353,9 +353,8 @@ def finalize_pass_draft(
         target: TargetLanguageVerdict,
     ) -> Result[tuple[PassDefinition, tuple[str, ...]], TranslationError]:
         # pass_prompt_overrides, pass_style_patch, and pass_output_patch
-        # reject per-pass prompts, style, and output on legacy and
-        # update_glossary passes, so no draft reaching this branch can
-        # carry them
+        # reject per-pass prompts, style, and output on update_glossary
+        # passes, so no draft reaching this branch can carry them
         instruction: str
         base_warnings: tuple[str, ...]
         match pass_draft.instruction:
@@ -364,7 +363,7 @@ def finalize_pass_draft(
                 base_warnings = (
                     (
                         "global prompt section override(s) {} do not apply to the "
-                        "legacy pass [{}]".format(
+                        "pass [{}]".format(
                             ", ".join(sorted(global_prompts)), pass_draft.name
                         ),
                     )

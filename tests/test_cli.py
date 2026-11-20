@@ -1743,18 +1743,18 @@ def test_check_config_shows_built_in_prompt_metadata(tmp_path: Path) -> None:
     )
 
 
-def test_check_config_labels_legacy_instructions_and_warns_on_unused_prompts(
+def test_check_config_labels_custom_instructions_and_warns_on_unused_prompts(
     tmp_path: Path,
 ) -> None:
-    config_path = tmp_path / "legacy.toml"
+    config_path = tmp_path / "global-override.toml"
     config_path.write_text(CONFIG_TEXT + "\n[prompts]\n" + 'accuracy = "Replaced."\n')
     state, stdout, _stderr = run_l2l(
         tmp_path, ["-c", str(config_path), "--check-config"]
     )
     assert state.kind is ExitKind.SUCCESS
-    assert "prompt=legacy instruction" in stdout
+    assert "prompt=custom instruction" in stdout
     assert "instruction text:" not in stdout
-    assert "do not apply to the legacy pass [translate]" in stdout
+    assert "do not apply to the pass [translate]" in stdout
 
 
 def test_check_config_shows_prompt_override_origins_and_warnings(
@@ -1784,8 +1784,8 @@ def test_check_config_shows_prompt_override_origins_and_warnings(
     assert "the empty prompt override for section style removes nothing" in stdout
 
 
-def test_per_pass_prompts_on_legacy_instruction_fail_config(tmp_path: Path) -> None:
-    config_path = tmp_path / "legacy.toml"
+def test_per_pass_prompts_on_custom_instruction_fail_config(tmp_path: Path) -> None:
+    config_path = tmp_path / "per-pass-prompts.toml"
     config_path.write_text(
         CONFIG_TEXT + "\n[pass.translate.prompts]\n" + 'style = "Short sentences."\n'
     )
@@ -1796,14 +1796,14 @@ def test_per_pass_prompts_on_legacy_instruction_fail_config(tmp_path: Path) -> N
     assert "per-pass prompt overrides apply only to" in final_message(state)
 
 
-def test_global_prompts_warn_on_legacy_passes(tmp_path: Path) -> None:
+def test_global_prompts_warn_on_custom_instruction_passes(tmp_path: Path) -> None:
     config_path = tmp_path / "global-override.toml"
     config_path.write_text(CONFIG_TEXT + "\n[prompts]\n" + 'accuracy = "Replaced."\n')
     state, stdout, _stderr = run_l2l(
         tmp_path, ["-c", str(config_path), "--check-config"]
     )
     assert state.kind is ExitKind.SUCCESS
-    assert "do not apply to the legacy pass [translate]" in stdout
+    assert "do not apply to the pass [translate]" in stdout
 
 
 def test_check_config_shows_resolved_style_and_guidance(tmp_path: Path) -> None:

@@ -228,7 +228,7 @@ def test_paragraph_rule_is_generated_not_static() -> None:
     assert paragraph_rule_text(False) not in analyser.instruction
 
 
-def legacy_draft() -> PassDraft:
+def custom_draft() -> PassDraft:
     return PassDraft(
         name="translate",
         mode="translate",
@@ -297,7 +297,7 @@ def test_selected_pass_roles_across_modes() -> None:
 
 def test_explicit_instruction_bytes_pass_through_unchanged() -> None:
     for draft, expected in (
-        (legacy_draft(), "Translate to {target_language}."),
+        (custom_draft(), "Translate to {target_language}."),
         (
             PassDraft(
                 name="translate",
@@ -397,7 +397,7 @@ def test_analysis_without_instruction_renders_the_analyser() -> None:
 
 def test_finalize_passes_renders_every_omitted_text_pass() -> None:
     finalized = finalize_passes(
-        (legacy_draft(), omitted_draft("translate")),
+        (custom_draft(), omitted_draft("translate")),
         FINALIZE_CONFIG,
         parse_source_language("auto"),
         {},

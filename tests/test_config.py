@@ -912,10 +912,10 @@ def test_cache_salts_follow_the_documented_version_bump() -> None:
         effective_language=parse_target_language("English"),
         source_language=parse_source_language("Chinese"),
     )
-    legacy = "5\x00p\x00i\x00english\x00[]\n"
-    assert current != legacy
-    assert current == "6\x00p\x00i\x00english\x00Chinese\x00[]\n\x00"
-    assert cache_key("text", "model", current) != cache_key("text", "model", legacy)
+    assert current == (
+        CACHE_SALT_VERSION + "\x00p\x00i\x00english\x00Chinese\x00[]\n\x00"
+    )
+    assert cache_key("text", "model", current) != cache_key("text", "model")
 
 
 def test_cache_key_variants() -> None:
@@ -1405,7 +1405,7 @@ def test_document_passes_rejects_name_key() -> None:
     assert "unknown key(s): name" in describe(result.error)
 
 
-def test_document_passes_rejects_legacy_array_format() -> None:
+def test_document_rejects_non_table_pass() -> None:
     result = parse_document("f", {"target_language": "English", "pass": 3})
     assert isinstance(result, Err)
     assert "[pass] must be a table" in describe(result.error)
@@ -2088,15 +2088,15 @@ def test_resolve_passes_carries_global_prompts_with_origins() -> None:
     assert global_prompts["fluency"].text == "CONFIG FLUENCY"
 
 
-def test_per_pass_prompts_error_on_legacy_and_glossary_passes() -> None:
+def test_per_pass_prompts_error_on_custom_and_glossary_passes() -> None:
     override: Mapping[PromptSectionName, PromptSectionOverride] = MappingProxyType(
         {"style": PromptSectionOverride("S", "pass-inline")}
     )
-    legacy = pass_draft_from(
+    custom = pass_draft_from(
         "f", "p", {}, CustomInstruction("instruction"), "translate", prompts=override
     )
-    assert isinstance(legacy, Err)
-    assert "per-pass prompt overrides apply only to" in describe(legacy.error)
+    assert isinstance(custom, Err)
+    assert "per-pass prompt overrides apply only to" in describe(custom.error)
 
     dedicated = pass_draft_from(
         "f",
@@ -2207,16 +2207,16 @@ def test_empty_override_on_empty_static_section_warns_as_no_op() -> None:
     assert ACCURACY_SECTION_TEXT not in finalized.instruction
 
 
-def test_global_prompts_warn_once_per_affected_legacy_pass() -> None:
-    legacy = PassDraft(
-        name="legacy",
+def test_global_prompts_warn_once_per_affected_custom_pass() -> None:
+    custom = PassDraft(
+        name="custom",
         mode="translate",
         instruction=CustomInstruction("Translate."),
         parameters={},
         target=parse_target_language("English"),
     )
     result = finalize_pass_draft(
-        legacy,
+        custom,
         Config("u", "k", "m", 1.0, 100, {}),
         parse_source_language("auto"),
         MappingProxyType(
@@ -2230,7 +2230,7 @@ def test_global_prompts_warn_once_per_affected_legacy_pass() -> None:
     finalized, warnings = result.value
     assert finalized.instruction == "Translate."
     assert len(warnings) == 1
-    assert "legacy pass [legacy]" in warnings[0]
+    assert "pass [custom]" in warnings[0]
     assert "accuracy" in warnings[0]
 
     glossary = PassDraft(
@@ -2310,7 +2310,7 @@ def test_parse_style_table_applies_present_keys_onto_the_base() -> None:
 
 
 def test_pass_style_errors_outside_rendered_text_passes() -> None:
-    legacy = pass_style_patch(
+    custom = pass_style_patch(
         "f",
         "p",
         {"style": {"formality": "formal"}},
@@ -2318,8 +2318,8 @@ def test_pass_style_errors_outside_rendered_text_passes() -> None:
         "translate",
         StylePolicy(),
     )
-    assert isinstance(legacy, Err)
-    assert "per-pass style applies only to" in describe(legacy.error)
+    assert isinstance(custom, Err)
+    assert "per-pass style applies only to" in describe(custom.error)
 
     analysis = pass_style_patch(
         "f", "p", {"style": {}}, BuiltInInstruction(), "analysis", StylePolicy()
@@ -2358,7 +2358,7 @@ def test_pass_style_errors_outside_rendered_text_passes() -> None:
     assert isinstance(omitted, Ok)
     assert omitted.value == StylePolicy(formality="informal")
 
-    legacy_omitted = pass_style_patch(
+    custom_omitted = pass_style_patch(
         "f",
         "p",
         {},
@@ -2366,8 +2366,8 @@ def test_pass_style_errors_outside_rendered_text_passes() -> None:
         "translate",
         StylePolicy(formality="informal"),
     )
-    assert isinstance(legacy_omitted, Ok)
-    assert legacy_omitted.value == StylePolicy()
+    assert isinstance(custom_omitted, Ok)
+    assert custom_omitted.value == StylePolicy()
 
 
 def test_document_glossary_requires_a_config_file_path() -> None:
@@ -2431,15 +2431,15 @@ def test_style_policy_flows_into_finalized_passes() -> None:
 
 
 def test_global_style_warns_when_unused_by_roles() -> None:
-    legacy = PassDraft(
-        name="legacy",
+    custom = PassDraft(
+        name="custom",
         mode="translate",
         instruction=CustomInstruction("Translate."),
         parameters={},
         target=parse_target_language("English"),
     )
     result = finalize_pass_draft(
-        legacy,
+        custom,
         Config("u", "k", "m", 1.0, 100, {}),
         parse_source_language("auto"),
         {},
@@ -2451,7 +2451,7 @@ def test_global_style_warns_when_unused_by_roles() -> None:
     _, warnings = result.value
     assert len(warnings) == 1
     assert "style settings do not apply" in warnings[0]
-    assert "legacy" in warnings[0]
+    assert "custom" in warnings[0]
 
     rendered = PassDraft(
         name="p",
@@ -2567,11 +2567,11 @@ def test_parse_output_table_applies_present_keys_onto_the_base() -> None:
 
 
 def test_pass_output_errors_outside_rendered_text_passes() -> None:
-    legacy = pass_output_patch(
+    custom = pass_output_patch(
         "f", "p", {"output": {}}, CustomInstruction("inst"), "translate", OutputPolicy()
     )
-    assert isinstance(legacy, Err)
-    assert "per-pass output applies only to" in describe(legacy.error)
+    assert isinstance(custom, Err)
+    assert "per-pass output applies only to" in describe(custom.error)
 
     analysis = pass_output_patch(
         "f", "p", {"output": {}}, BuiltInInstruction(), "analysis", OutputPolicy()
@@ -2600,7 +2600,7 @@ def test_pass_output_errors_outside_rendered_text_passes() -> None:
     assert isinstance(omitted, Ok)
     assert omitted.value == OutputPolicy(paragraphs="approximate")
 
-    legacy_omitted = pass_output_patch(
+    custom_omitted = pass_output_patch(
         "f",
         "p",
         {},
@@ -2608,8 +2608,8 @@ def test_pass_output_errors_outside_rendered_text_passes() -> None:
         "translate",
         OutputPolicy(paragraphs="approximate"),
     )
-    assert isinstance(legacy_omitted, Ok)
-    assert legacy_omitted.value == OutputPolicy()
+    assert isinstance(custom_omitted, Ok)
+    assert custom_omitted.value == OutputPolicy()
 
 
 def test_parse_glossary_entry_type_names_the_offending_value() -> None:
@@ -2738,9 +2738,9 @@ def test_maximum_characters_renders_and_salts() -> None:
         replace(finalized, output=OutputPolicy(maximum_characters=CharacterLimit(100)))
     )
     assert output_policy_salt_component(finalized) != ""
-    legacy_result = finalize_pass_draft(
+    custom_result = finalize_pass_draft(
         PassDraft(
-            name="legacy",
+            name="custom",
             mode="translate",
             instruction=CustomInstruction("T."),
             parameters={},
@@ -2753,20 +2753,20 @@ def test_maximum_characters_renders_and_salts() -> None:
         OutputPolicy(),
         InheritedParagraphs(),
     )
-    assert isinstance(legacy_result, Ok)
-    assert output_policy_salt_component(legacy_result.value[0]) == ""
+    assert isinstance(custom_result, Ok)
+    assert output_policy_salt_component(custom_result.value[0]) == ""
 
 
 def test_global_output_warns_when_unused() -> None:
-    legacy = PassDraft(
-        name="legacy",
+    custom = PassDraft(
+        name="custom",
         mode="translate",
         instruction=CustomInstruction("Translate."),
         parameters={},
         target=parse_target_language("English"),
     )
     result = finalize_pass_draft(
-        legacy,
+        custom,
         Config("u", "k", "m", 1.0, 100, {}),
         parse_source_language("auto"),
         {},

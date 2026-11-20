@@ -492,14 +492,11 @@ def output_policy_salt_component(pass_definition: PassDefinition) -> str:
     if pass_definition.prompt_role == CUSTOM_PROMPT_SELECTION:
         return ""
 
-    # the resolved tolerance has always carried the same value under both
-    # labels; keeping them preserves existing cache keys
     tolerance_text = paragraph_tolerance_salt_text(pass_definition.paragraph_tolerance)
     maximum_characters_text = maximum_characters_salt_text(
         pass_definition.output.maximum_characters
     )
     return salt(
-        f"unit_tolerance={tolerance_text}",
         f"pass_tolerance={tolerance_text}",
         f"maximum_characters={maximum_characters_text}",
     )
