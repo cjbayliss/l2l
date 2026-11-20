@@ -162,6 +162,15 @@ def test_glossary_rendering_guidance_follows_source_and_target_scripts() -> None
     assert guidance("你好南京大观园。", "Russian") == ""
 
 
+def test_pinyin_guidance_leaves_translatable_names_unromanized() -> None:
+    guidance_text = glossary_rendering_guidance_text(
+        dominant_script("你好南京大观园。"),
+        target_language_scripts(parse_target_language("French")),
+    )
+    assert "translated" in guidance_text
+    assert "romanized" in guidance_text
+
+
 def test_glossary_extraction_instruction_joins_script_guidance() -> None:
     settings = build_settings()
     rendered = glossary_extraction_instruction_with(

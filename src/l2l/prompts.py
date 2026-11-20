@@ -375,8 +375,12 @@ def target_scripts_guidance_text(target_language: TargetLanguageVerdict) -> str:
 
 
 GLOSSARY_PINYIN_RENDERING_GUIDANCE_TEXT: Final = (
-    'The source text is Chinese: "translated" holds the Hanyu Pinyin '
-    "romanization with its diacritic tone marks (Guān Yǔ, never Guan Yu)."
+    "The source text is Chinese: when a name is romanized instead of "
+    'translated, "translated" holds the Hanyu Pinyin romanization with '
+    "its diacritic tone marks (Guān Yǔ, never Guan Yu). Names that read "
+    "as ordinary words or phrases in the target language (descriptive "
+    "titles, labels) are translated and never romanized: 89服 is "
+    '"Server 89", not "89 Fú".'
 )
 
 
