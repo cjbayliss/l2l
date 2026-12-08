@@ -26,6 +26,7 @@ from l2l.filtering import (
     FilterSpec,
     NoFilterScript,
     PatternFilter,
+    RejoinParagraphsFilter,
     ShortParagraphsFilter,
     parse_filter_kind,
 )
@@ -169,6 +170,7 @@ def filter_spec_from_kind(
         "duplicate_paragraphs": {"kind"},
         "pattern": {"kind", "pattern"},
         "short_paragraphs": {"kind", "minimum_characters"},
+        "rejoin_paragraphs": {"kind"},
     }[kind]
     unknown = sorted(set(table) - allowed)
     if unknown:
@@ -183,6 +185,8 @@ def filter_spec_from_kind(
             return Ok(DuplicateParagraphsFilter())
         case "pattern":
             return parse_pattern_filter(path, table)
+        case "rejoin_paragraphs":
+            return Ok(RejoinParagraphsFilter())
         case "short_paragraphs":
             return parse_short_paragraphs_filter(path, table)
 
@@ -197,10 +201,14 @@ def parse_filter_spec(
         case Ok("duplicate_paragraphs"):
             return Ok(DuplicateParagraphsFilter())
 
+        case Ok("rejoin_paragraphs"):
+            return Ok(RejoinParagraphsFilter())
+
         case _:
             return fail_config(
                 f"{path}: [filter] filters entry {index + 1} must be "
-                '"duplicate_paragraphs" or a table with a valid kind and its options'
+                '"duplicate_paragraphs", "rejoin_paragraphs" or a table with '
+                "a valid kind and its options"
             )
 
 

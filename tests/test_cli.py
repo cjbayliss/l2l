@@ -460,6 +460,49 @@ def test_built_in_filters_remove_paragraphs_before_translation(
     assert "removed paragraph 2: 'Keep one'" in log
 
 
+def test_rejoin_filter_merges_split_paragraphs_before_translation(
+    tmp_path: Path,
+) -> None:
+    config_path = write_config(tmp_path)
+    config_path.write_text(
+        config_path.read_text()
+        + '\n[filter]\nfilters = [{ kind = "rejoin_paragraphs" }]\n'
+    )
+    chunks: list[JsonObject] = [
+        *stream_chunks('He said: "Hello."\n\nGoodbye.'),
+        {"choices": [{"delta": {}}], "usage": USAGE},
+    ]
+    http = FakeHttp([FakeStreamResponse(chunks)])
+    stdout, stderr = io.StringIO(), io.StringIO()
+    state = cli.main(
+        [
+            "-c",
+            str(config_path),
+            "--no-cache",
+            "--verbose",
+        ],
+        cache_environment(tmp_path),
+        io.StringIO("他说道：\n“你好。”\n再见。"),
+        stdout,
+        stderr,
+        time.time,
+        http.open,
+    ).run()
+    assert state.kind is ExitKind.SUCCESS
+    assert stdout.getvalue() == 'He said: "Hello."\n\nGoodbye.\n'
+    assert len(http.requests) == 1
+    request_body = json.loads(http.requests[0].body.decode("utf-8"))
+    request_text = json.dumps(request_body, ensure_ascii=False)
+    assert "他说道：“你好。”" in request_text
+    assert "再见。" in request_text
+    log = stderr.getvalue()
+    assert "filter 'rejoin_paragraphs': merged 1 of 3 paragraph(s)" in log
+    assert (
+        "filter 'rejoin_paragraphs': merged paragraph 2 into the previous: "
+        "'“你好。”'" in log
+    )
+
+
 def test_filter_script_runs_before_dry_run_planning(tmp_path: Path) -> None:
     config_path = write_config(tmp_path)
     script = [

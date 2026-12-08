@@ -53,7 +53,9 @@ from l2l.effects import (
 from l2l.errors import TranslationError, describe, fail_config, fail_filter
 from l2l.filtering import (
     EmptiedFilterOutcome,
+    FilterKind,
     FilterOutcome,
+    FilterRemoval,
     FilterScript,
     FilterScriptNotRun,
     FilterScriptOutcome,
@@ -660,19 +662,34 @@ def build_context(
     )
 
 
+def filter_report_verb(kind: FilterKind) -> str:
+    match kind:
+        case "rejoin_paragraphs":
+            return "merged"
+
+        case _:
+            return "removed"
+
+
+def filter_removal_description(removal: FilterRemoval) -> str:
+    verb = filter_report_verb(removal.kind)
+    detail = " into the previous" if removal.kind == "rejoin_paragraphs" else ""
+    return (
+        f"filter {removal.kind!r}: {verb} paragraph {removal.index + 1}{detail}: "
+        f"{normalized_paragraph(removal.text)!r}"
+    )
+
+
 def report_filter_outcome(console: Console, outcome: FilterOutcome) -> IO[None]:
     summaries = (
         console.log(
-            f"filter {kind!r}: removed {count} of "
+            f"filter {kind!r}: {filter_report_verb(kind)} {count} of "
             f"{outcome.paragraph_count} paragraph(s)"
         )
         for kind, count in removal_counts(outcome.removals)
     )
     details = (
-        console.log_verbose(
-            f"filter {removal.kind!r}: removed paragraph {removal.index + 1}: "
-            f"{normalized_paragraph(removal.text)!r}"
-        )
+        console.log_verbose(filter_removal_description(removal))
         for removal in outcome.removals
     )
     return reduce(io_and_then, (*summaries, *details), io_pure(None))

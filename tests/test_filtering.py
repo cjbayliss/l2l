@@ -12,9 +12,12 @@ from l2l.filtering import (
     FilterSettings,
     KeptFilterOutcome,
     PatternFilter,
+    RejoinParagraphsFilter,
     ShortParagraphsFilter,
     duplicate_paragraph_removals,
     filter_paragraphs,
+    joined_text,
+    rejoin_paragraph_removals,
     removal_counts,
     short_paragraph_removals,
     spec_removals,
@@ -50,6 +53,7 @@ def test_spec_removals_handles_each_kind() -> None:
     assert spec_removals(pattern, paragraphs) == (1,)
     assert spec_removals(short, paragraphs) == (0, 2)
     assert spec_removals(PatternFilter(re.compile(r"nomatch")), paragraphs) == ()
+    assert spec_removals(RejoinParagraphsFilter(), paragraphs) == ()
 
 
 def test_filter_paragraphs_composes_filters_and_canonicalizes_separators() -> None:
@@ -91,6 +95,69 @@ def test_filter_paragraphs_reports_an_emptied_document() -> None:
     )
 
 
+def test_joined_text_only_separates_ascii_word_wraps() -> None:
+    assert joined_text("hello", "world") == "hello world"
+    assert joined_text("说了一句：", "“去高铁站。”") == "说了一句：“去高铁站。”"
+    assert joined_text("翻出几十块灵石，", "21岁喜当妈：别找我了。") == (
+        "翻出几十块灵石，21岁喜当妈：别找我了。"
+    )
+
+
+def test_rejoin_paragraph_removals_merges_continuations_only() -> None:
+    paragraphs = (
+        "系统理直气壮的道：",
+        "“说了你肯定经常问我。”",
+        "姓名：林晚星",
+        "性别：女",
+        "最后又翻出几十块灵石，",
+        "将东西都收好。",
+        "她低声道：“我很失望，",
+        "你竟然瞒着我。”",
+    )
+    rebuilt, removals = rejoin_paragraph_removals(paragraphs)
+    assert rebuilt == (
+        "系统理直气壮的道：“说了你肯定经常问我。”",
+        "姓名：林晚星",
+        "性别：女",
+        "最后又翻出几十块灵石，将东西都收好。",
+        "她低声道：“我很失望，你竟然瞒着我。”",
+    )
+    assert tuple(removal.index for removal in removals) == (1, 5, 7)
+    assert all(removal.kind == "rejoin_paragraphs" for removal in removals)
+
+
+def test_rejoin_paragraph_removals_joins_lines_inside_paragraphs() -> None:
+    rebuilt, removals = rejoin_paragraph_removals(
+        ("他说道：\n“你好。”", "广告位招租\n性别：女")
+    )
+    assert rebuilt == ("他说道：“你好。”", "广告位招租\n性别：女")
+    assert removals == ()
+
+
+def test_filter_paragraphs_rejoins_before_removal_filters() -> None:
+    text = "他说道：\n“你好。”\n广告位招租\n性别：女"
+    verdict = filter_paragraphs(
+        text, (RejoinParagraphsFilter(), PatternFilter(re.compile(r"广告")))
+    )
+    assert isinstance(verdict, KeptFilterOutcome)
+    outcome = verdict.outcome
+    assert outcome.text == "他说道：“你好。”\n\n性别：女"
+    assert outcome.paragraph_count == 4
+    assert tuple((removal.index, removal.kind) for removal in outcome.removals) == (
+        (1, "rejoin_paragraphs"),
+        (1, "pattern"),
+    )
+
+
+def test_filter_paragraphs_rejoins_without_punctuation_loss() -> None:
+    verdict = filter_paragraphs("他说道：\n“你好。”", (RejoinParagraphsFilter(),))
+    assert isinstance(verdict, KeptFilterOutcome)
+    assert verdict.outcome.text == "他说道：“你好。”"
+    assert verdict.outcome.removals == (
+        FilterRemoval(1, "rejoin_paragraphs", "“你好。”"),
+    )
+
+
 def test_parse_filter_table_accepts_script_and_all_filter_forms() -> None:
     result = parse_filter_table(
         "f",
@@ -119,6 +186,16 @@ def test_parse_filter_table_accepts_script_and_all_filter_forms() -> None:
     assert array_command == Ok(
         FilterSettings(script=FilterScript(("python3", "clean.py")))
     )
+
+
+def test_parse_filter_table_accepts_rejoin_paragraphs_shorthand_and_table() -> None:
+    shorthand = parse_filter_table("f", {"filters": ["rejoin_paragraphs"]})
+    assert isinstance(shorthand, Ok)
+    assert shorthand.value.filters == (RejoinParagraphsFilter(),)
+
+    table = parse_filter_table("f", {"filters": [{"kind": "rejoin_paragraphs"}]})
+    assert isinstance(table, Ok)
+    assert table.value.filters == (RejoinParagraphsFilter(),)
 
 
 def test_parse_filter_table_rejects_invalid_tables_and_empty_settings() -> None:

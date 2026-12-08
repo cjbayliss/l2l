@@ -156,11 +156,18 @@ substitute_glossary_terms = false
 #     (requires the "pattern" key)
 #   - short_paragraphs: drop paragraphs shorter than a character count
 #     (requires the "minimum_characters" key)
+#   - rejoin_paragraphs: merge each paragraph that reads as a continuation
+#     (unclosed dialogue quote, trailing clause punctuation such as "，",
+#     or a dialogue colon before an opening quote) into the previous
+#     paragraph. Repairs source text whose paragraphs were split across
+#     single newlines. Runs before the removal filters regardless of its
+#     position in the array (no extra keys)
 # Must not be empty if present.
 filters = [
   "duplicate_paragraphs",
   { kind = "pattern", pattern = "^\\s*(chapter|Chapter)\\s+[0-9IVXLC]+\\s*$" },
   { kind = "short_paragraphs", minimum_characters = 3 },
+  # { kind = "rejoin_paragraphs" },
 ]
 
 # ---------------------------------------------------------------------------

@@ -10,12 +10,15 @@ from typing import ClassVar, Final, Literal, final
 from l2l.monads import Err, Ok, Result
 from l2l.text import split_paragraphs
 
-type FilterKind = Literal["duplicate_paragraphs", "pattern", "short_paragraphs"]
+type FilterKind = Literal[
+    "duplicate_paragraphs", "pattern", "short_paragraphs", "rejoin_paragraphs"
+]
 
 FILTER_KINDS: Final[tuple[FilterKind, ...]] = (
     "duplicate_paragraphs",
     "pattern",
     "short_paragraphs",
+    "rejoin_paragraphs",
 )
 
 
@@ -55,7 +58,18 @@ class ShortParagraphsFilter:
     kind: ClassVar[FilterKind] = "short_paragraphs"
 
 
-type FilterSpec = DuplicateParagraphsFilter | PatternFilter | ShortParagraphsFilter
+@final
+@dataclass(frozen=True, slots=True)
+class RejoinParagraphsFilter:
+    kind: ClassVar[FilterKind] = "rejoin_paragraphs"
+
+
+type FilterSpec = (
+    DuplicateParagraphsFilter
+    | PatternFilter
+    | ShortParagraphsFilter
+    | RejoinParagraphsFilter
+)
 
 
 @final
@@ -129,6 +143,11 @@ type FilterVerdict = KeptFilterOutcome | EmptiedFilterOutcome
 
 WHITESPACE_PATTERN: Final = re.compile(r"\s+")
 
+CONTINUATION_PUNCTUATION: Final = "，、；"
+DIALOGUE_COLON: Final = "："
+OPENING_DIALOGUE_QUOTES: Final = "“「『"
+CLOSING_DIALOGUE_QUOTES: Final = "”」』"
+
 
 def normalized_paragraph(text: str) -> str:
     return WHITESPACE_PATTERN.sub(" ", text).strip()
@@ -172,9 +191,89 @@ def spec_removals(spec: FilterSpec, paragraphs: tuple[str, ...]) -> tuple[int, .
         case ShortParagraphsFilter(minimum_characters):
             return short_paragraph_removals(paragraphs, minimum_characters)
 
+        # Rejoins merge paragraphs instead of removing them; the merge stage
+        # in `filter_paragraphs` handles this kind.
+        case RejoinParagraphsFilter():
+            return ()
+
+
+def unbalanced_dialogue_quotes(text: str) -> int:
+    return sum(
+        text.count(opening) - text.count(closing)
+        for opening, closing in zip(
+            OPENING_DIALOGUE_QUOTES, CLOSING_DIALOGUE_QUOTES, strict=True
+        )
+    )
+
+
+def paragraph_continues_into(current: str, following: str) -> bool:
+    # Unclosed dialogue quotes outrank punctuation: the quote must be closed
+    # before the paragraph may end, whatever the final character is.
+    if unbalanced_dialogue_quotes(current) > 0:
+        return True
+
+    if not current:
+        return False
+
+    final_character = current[-1]
+    if final_character in CONTINUATION_PUNCTUATION:
+        return True
+
+    return (
+        final_character == DIALOGUE_COLON and following[:1] in OPENING_DIALOGUE_QUOTES
+    )
+
+
+def joined_text(left: str, right: str) -> str:
+    boundary = left[-1:] + right[:1]
+    # Only two ASCII alphanumeric characters at the seam suggest a word wrap;
+    # everything else (CJK on either side) joins without a separator.
+    separator = " " if boundary.isascii() and boundary.isalnum() else ""
+    return left + separator + right
+
+
+def joined_paragraph_text(paragraph: str) -> str:
+    segments: list[str] = []
+    for line in paragraph.splitlines():
+        text = line.strip()
+        if segments and paragraph_continues_into(segments[-1], text):
+            segments[-1] = joined_text(segments[-1], text)
+        else:
+            segments.append(text)
+    return "\n".join(segments)
+
+
+def rejoin_paragraph_removals(
+    paragraphs: tuple[str, ...],
+) -> tuple[tuple[str, ...], tuple[FilterRemoval, ...]]:
+    rebuilt: list[str] = []
+    removals: list[FilterRemoval] = []
+    for index, paragraph in enumerate(paragraphs):
+        text = joined_paragraph_text(paragraph)
+        if rebuilt and paragraph_continues_into(rebuilt[-1], text):
+            rebuilt[-1] = joined_text(rebuilt[-1], text)
+            removals.append(FilterRemoval(index, RejoinParagraphsFilter.kind, text))
+        else:
+            rebuilt.append(text)
+    return tuple(rebuilt), tuple(removals)
+
 
 def filter_paragraphs(text: str, specs: tuple[FilterSpec, ...]) -> FilterVerdict:
     paragraphs, _separators = split_paragraphs(text)
+    paragraph_count = len(paragraphs)
+    # Rejoin rewrites the paragraph list (paragraphs merge into their
+    # predecessor), so it runs before the removal filters, which index into
+    # the post-rejoin list.
+    merges: list[FilterRemoval] = []
+    for spec in specs:
+        match spec:
+            case RejoinParagraphsFilter():
+                paragraphs, rejoin_removals = rejoin_paragraph_removals(paragraphs)
+                merges.extend(rejoin_removals)
+
+            case _:
+                pass
+
     found: dict[int, FilterRemoval] = {}
     for spec in specs:
         for index in spec_removals(spec, paragraphs):
@@ -184,7 +283,8 @@ def filter_paragraphs(text: str, specs: tuple[FilterSpec, ...]) -> FilterVerdict
     kept = tuple(
         paragraph for index, paragraph in enumerate(paragraphs) if index not in found
     )
-    outcome = FilterOutcome("\n\n".join(kept), len(paragraphs), tuple(found.values()))
+    removals = (*merges, *found.values())
+    outcome = FilterOutcome("\n\n".join(kept), paragraph_count, removals)
     # Whitespace-only kept paragraphs still strip to empty, so the verdict is
     # decided on the joined text rather than on `kept` alone.
     return (
