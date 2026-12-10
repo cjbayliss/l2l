@@ -126,6 +126,17 @@ def test_rejoin_paragraph_removals_merges_continuations_only() -> None:
     assert all(removal.kind == "rejoin_paragraphs" for removal in removals)
 
 
+def test_rejoin_paragraph_removals_stops_at_typo_unclosed_quote() -> None:
+    paragraphs = (
+        "白颖：“行，你回去好好和我哥说说。",
+        "“好，我知道。”",
+        "晚上关门以后，收拾完把店里剩下的菜让嫂子带回了家去。",
+    )
+    rebuilt, removals = rejoin_paragraph_removals(paragraphs)
+    assert rebuilt == paragraphs
+    assert removals == ()
+
+
 def test_rejoin_paragraph_removals_joins_lines_inside_paragraphs() -> None:
     rebuilt, removals = rejoin_paragraph_removals(
         ("他说道：\n“你好。”", "广告位招租\n性别：女")

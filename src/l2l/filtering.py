@@ -144,6 +144,7 @@ type FilterVerdict = KeptFilterOutcome | EmptiedFilterOutcome
 WHITESPACE_PATTERN: Final = re.compile(r"\s+")
 
 CONTINUATION_PUNCTUATION: Final = "，、；"
+TERMINAL_PUNCTUATION: Final = "。！？…"
 DIALOGUE_COLON: Final = "："
 OPENING_DIALOGUE_QUOTES: Final = "“「『"
 CLOSING_DIALOGUE_QUOTES: Final = "”」』"
@@ -207,15 +208,19 @@ def unbalanced_dialogue_quotes(text: str) -> int:
 
 
 def paragraph_continues_into(current: str, following: str) -> bool:
-    # Unclosed dialogue quotes outrank punctuation: the quote must be closed
-    # before the paragraph may end, whatever the final character is.
-    if unbalanced_dialogue_quotes(current) > 0:
-        return True
-
     if not current:
         return False
 
     final_character = current[-1]
+    # An unclosed quote forces continuation, unless the paragraph already ends
+    # with sentence-final punctuation: there the quote is a source typo, and
+    # honouring it would cascade-merge every following paragraph.
+    if (
+        unbalanced_dialogue_quotes(current) > 0
+        and final_character not in TERMINAL_PUNCTUATION
+    ):
+        return True
+
     if final_character in CONTINUATION_PUNCTUATION:
         return True
 
