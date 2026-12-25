@@ -1692,6 +1692,23 @@ def test_load_setup_resolves_and_merges_glossaries(tmp_path: Path) -> None:
         assert pass_definition.instruction == "Translate."
 
 
+def test_load_setup_treats_unwritten_glossary_files_as_empty(tmp_path: Path) -> None:
+    config_path = tmp_path / "book.toml"
+    config_path.write_text(SELECTED_CONFIG_TEXT, encoding="utf-8")
+    (tmp_path / "selected-glossary.json").write_text("\n", encoding="utf-8")
+
+    not_written = tmp_path / "not-written.json"
+    arguments = replace(glossary_arguments(config_path), glossary=(str(not_written),))
+    result = load_setup(arguments, {"XDG_CONFIG_HOME": str(tmp_path / "nouser")}).run()
+    assert isinstance(result, Ok)
+    setup = result.value
+    assert setup.glossary_paths == (
+        str(tmp_path / "selected-glossary.json"),
+        str(not_written),
+    )
+    assert setup.glossary_entries == ()
+
+
 def test_load_setup_without_glossary_keeps_instructions(tmp_path: Path) -> None:
     config_path = tmp_path / "book.toml"
     config_path.write_text(

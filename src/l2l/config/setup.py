@@ -131,11 +131,7 @@ def assemble_setup(
             resolve_passes(path, document_result)
             if resolve_pipeline_passes
             else io_result(Ok(ResolvedPasses.empty())),
-            resolve_glossaries(
-                document_result,
-                arguments.glossary,
-                arguments.default_glossary,
-            ),
+            resolve_glossaries(document_result, arguments.glossary),
         ),
         setup_with,
     )

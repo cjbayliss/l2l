@@ -22,7 +22,7 @@ from l2l.effects import (
     ensure_directory,
     entry_paths,
     file_age,
-    load_json,
+    load_glossary_json,
     load_toml,
     path_is_directory,
     read_text_file,
@@ -73,20 +73,24 @@ def test_load_toml_rejects_non_json_values(tmp_path: Path) -> None:
     assert "must contain only JSON values" in describe(outcome.error)
 
 
-def test_load_json_reads_and_reports_errors(tmp_path: Path) -> None:
+def test_load_glossary_json_parses_and_tolerates_unwritten_files(
+    tmp_path: Path,
+) -> None:
     path = tmp_path / "glossary.json"
     path.write_text('[{"original": "x", "translated": "y"}]', encoding="utf-8")
-    assert load_json(str(path), "glossary file").run() == Ok(
+    assert load_glossary_json(str(path)).run() == Ok(
         [{"original": "x", "translated": "y"}]
     )
 
-    missing = load_json(str(tmp_path / "absent.json"), "glossary file").run()
-    assert isinstance(missing, Err)
-    assert "could not read glossary file" in describe(missing.error)
+    assert load_glossary_json(str(tmp_path / "absent.json")).run() == Ok([])
+
+    blank = tmp_path / "blank.json"
+    blank.write_text("\n", encoding="utf-8")
+    assert load_glossary_json(str(blank)).run() == Ok([])
 
     broken = tmp_path / "broken.json"
     broken.write_text("{not json", encoding="utf-8")
-    malformed = load_json(str(broken), "glossary file").run()
+    malformed = load_glossary_json(str(broken)).run()
     assert isinstance(malformed, Err)
     assert "cannot parse glossary file" in describe(malformed.error)
 

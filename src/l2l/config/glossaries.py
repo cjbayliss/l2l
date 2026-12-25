@@ -6,18 +6,15 @@ from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
 
-from l2l.effects import load_json, path_exists
+from l2l.effects import load_glossary_json
 from l2l.glossary import (
     merge_glossary_entries,
     parse_glossary_document,
 )
 from l2l.monads import (
     IO,
-    Ok,
     Result,
-    io_bind,
     io_map,
-    io_result,
     io_traverse,
     result_bind,
     result_bind_io,
@@ -41,20 +38,6 @@ def glossary_paths(
     return document.glossary_paths + command_line_paths
 
 
-def load_glossary_document(
-    path: str, default_path: str
-) -> IO[Result[JsonValue, TranslationError]]:
-    if path != default_path:
-        return load_json(path, "glossary file")
-
-    def after_existence(exists: bool) -> IO[Result[JsonValue, TranslationError]]:
-        # The default state file is managed by l2l itself and may not exist
-        # yet; treat it as an empty glossary instead of failing the run.
-        return load_json(path, "glossary file") if exists else io_result(Ok([]))
-
-    return io_bind(path_exists(path), after_existence)
-
-
 def parsed_glossaries(
     paths: tuple[str, ...], loaded: tuple[JsonValue, ...]
 ) -> Result[Glossaries, TranslationError]:
@@ -73,35 +56,26 @@ def parsed_glossaries(
 
 
 def load_glossaries(
-    paths: tuple[str, ...], default_path: str
+    paths: tuple[str, ...],
 ) -> IO[Result[Glossaries, TranslationError]]:
     def parsed(
         loaded_result: Result[tuple[JsonValue, ...], TranslationError],
     ) -> Result[Glossaries, TranslationError]:
         return result_bind(loaded_result, partial(parsed_glossaries, paths))
 
-    return io_map(
-        io_traverse(paths, partial(load_glossary_document, default_path=default_path)),
-        parsed,
-    )
+    return io_map(io_traverse(paths, load_glossary_json), parsed)
 
 
 def resolve_glossaries(
     document_result: DocumentResult,
     command_line_paths: tuple[str, ...],
-    default_path: str,
 ) -> IO[Result[Glossaries, TranslationError]]:
     def document_paths(document: ConfigDocument) -> tuple[str, ...]:
         return glossary_paths(document, command_line_paths)
 
-    def glossaries_for_paths(
-        paths: tuple[str, ...],
-    ) -> IO[Result[Glossaries, TranslationError]]:
-        return load_glossaries(paths, default_path)
-
     return result_bind_io(
         result_map(document_result, document_paths),
-        glossaries_for_paths,
+        load_glossaries,
     )
 
 

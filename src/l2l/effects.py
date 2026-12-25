@@ -161,18 +161,28 @@ def load_toml(path: str, description: str) -> IO[Result[JsonObject, TranslationE
     return IO(thunk)
 
 
-def load_json(path: str, description: str) -> IO[Result[JsonValue, TranslationError]]:
+def load_glossary_json(path: str) -> IO[Result[JsonValue, TranslationError]]:
     def thunk() -> Result[JsonValue, TranslationError]:
         try:
             with open(path, encoding="utf-8") as handle:
-                loaded = json.loads(handle.read())
+                content = handle.read()
+        except FileNotFoundError:
+            # Glossary files are written by l2l itself, so a file that is
+            # missing or blank is a glossary that has not been written yet.
+            return Ok([])
         except OSError as error:
-            return fail_file_error(path, "read " + description, str(error))
+            return fail_file_error(path, "read glossary file", str(error))
+
+        if not content.strip():
+            return Ok([])
+
+        try:
+            loaded = json.loads(content)
         except json.JSONDecodeError as error:
-            return fail_config(f"cannot parse {description} {path}: {error}")
+            return fail_config(f"cannot parse glossary file {path}: {error}")
 
         if not is_json_value(loaded):
-            return fail_config(f"{description} {path} must contain only JSON values")
+            return fail_config(f"glossary file {path} must contain only JSON values")
 
         return Ok(loaded)
 
