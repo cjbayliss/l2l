@@ -7,6 +7,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, final, get_args
 lazy from collections.abc import Mapping
 
+from l2l.glossary import MAXIMUM_GLOSSARY_ENTRIES
 from l2l.languages import (
     NON_LANGUAGE_CODES,
     AutoSource,
@@ -400,6 +401,7 @@ def glossary_extraction_instruction_with(
 ) -> str:
     return joined_fragments(
         instruction,
+        GLOSSARY_ENTRY_LIMIT_RULE_TEXT,
         glossary_rendering_guidance_text(
             dominant_script(text), target_language_scripts(target_language)
         ),
@@ -501,6 +503,15 @@ and mention any other candidate only inside "notes".
 Output JSON only: no markdown fences, no commentary. The target
 language is named in the user message.
 """
+
+GLOSSARY_ENTRY_LIMIT_RULE_TEXT: Final = (
+    f"Return at most {MAXIMUM_GLOSSARY_ENTRIES} entries, proper names "
+    "only: named characters, place names, and named organizations or "
+    "sects. Technique names, cultivation realms or stages, item names, "
+    "and generic noun phrases are never entries. When the source text "
+    "has more proper names than fit, keep the ones most important for "
+    "rendering the story consistently."
+)
 
 ASCII_FIX_INSTRUCTION_TEXT: Final = """
 This paragraph failed to be fully translated or contains non-ASCII

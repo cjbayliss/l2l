@@ -70,6 +70,7 @@ from l2l.filtering import (
 from l2l.glossary import (
     entries_to_json_text,
     extraction_user_message,
+    glossary_extraction_parameters,
     glossary_response_format,
     integrate_glossary_reply,
     parse_model_glossary_reply,
@@ -1137,7 +1138,7 @@ def extract_glossary_program(
                     text,
                 ),
                 run_context.config.model,
-                {},
+                glossary_extraction_parameters(run_context.config.parameters),
                 Usage(),
                 response_format=glossary_response_format(
                     run_context.no_structured_output

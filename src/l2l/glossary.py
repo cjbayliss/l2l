@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from functools import partial, reduce
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, final, get_args
 
 from l2l.errors import (
@@ -32,11 +33,17 @@ from l2l.monads import (
 from l2l.text import strip_think_tag
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
 GlossaryEntryType = Literal["character", "place", "other"]
 
 GLOSSARY_ENTRY_TYPES: Final[tuple[GlossaryEntryType, ...]] = get_args(GlossaryEntryType)
+
+MAXIMUM_GLOSSARY_ENTRIES: Final = 128
+GLOSSARY_EXTRACTION_MAXIMUM_OUTPUT_TOKENS: Final = 16384
+GLOSSARY_EXTRACTION_CALL_DEFAULTS: Final[Mapping[str, JsonValue]] = MappingProxyType(
+    {"max_tokens": GLOSSARY_EXTRACTION_MAXIMUM_OUTPUT_TOKENS}
+)
 
 
 @final
@@ -493,6 +500,12 @@ def decode_json_document(content: str) -> Result[JsonValue, json.JSONDecodeError
             return Err(strict_error)
 
 
+def glossary_extraction_parameters(
+    configured: Mapping[str, JsonValue],
+) -> Mapping[str, JsonValue]:
+    return MappingProxyType({**GLOSSARY_EXTRACTION_CALL_DEFAULTS, **configured})
+
+
 def glossary_response_format(
     no_structured_output: bool = False,
 ) -> dict[str, JsonValue]:
@@ -509,6 +522,7 @@ def glossary_response_format(
                 "properties": {
                     "entries": {
                         "type": "array",
+                        "maxItems": MAXIMUM_GLOSSARY_ENTRIES,
                         "items": {
                             "type": "object",
                             "properties": {

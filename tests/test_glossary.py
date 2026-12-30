@@ -7,6 +7,8 @@ import pytest
 from l2l.errors import GlossaryReplyError, describe
 from l2l.glossary import (
     GLOSSARY_ENTRY_TYPES,
+    GLOSSARY_EXTRACTION_MAXIMUM_OUTPUT_TOKENS,
+    MAXIMUM_GLOSSARY_ENTRIES,
     AllGlossaryTypes,
     GlossaryEntry,
     MissingGlossaryText,
@@ -15,6 +17,7 @@ from l2l.glossary import (
     SuppliedGlossaryText,
     entries_to_json_text,
     extraction_user_message,
+    glossary_extraction_parameters,
     glossary_response_format,
     instruction_with_glossary,
     integrate_glossary_reply,
@@ -463,5 +466,21 @@ def test_glossary_response_format_is_strict_mode_compliant() -> None:
     reply_entries_property = schema_at(
         response_format, "json_schema", "schema", "properties", "entries"
     )
+    assert reply_entries_property["maxItems"] == MAXIMUM_GLOSSARY_ENTRIES
     assert reply_entries_property["items"] == entry_schema
     assert glossary_response_format(True) == {}
+
+
+def test_glossary_extraction_parameters_keep_configured_overrides() -> None:
+    merged = glossary_extraction_parameters(
+        {"max_tokens": 4096, "reasoning_effort": "high"}
+    )
+    assert merged["max_tokens"] == 4096
+    assert merged["reasoning_effort"] == "high"
+    assert merged["max_tokens"] != GLOSSARY_EXTRACTION_MAXIMUM_OUTPUT_TOKENS
+
+
+def test_glossary_extraction_parameters_default_to_the_output_bound() -> None:
+    assert glossary_extraction_parameters({}) == {
+        "max_tokens": GLOSSARY_EXTRACTION_MAXIMUM_OUTPUT_TOKENS
+    }

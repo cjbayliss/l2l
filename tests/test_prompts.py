@@ -13,6 +13,7 @@ from l2l.config.resolution import (
     finalize_passes,
     selected_pass_roles,
 )
+from l2l.glossary import MAXIMUM_GLOSSARY_ENTRIES
 from l2l.languages import (
     parse_source_language,
     parse_target_language,
@@ -31,6 +32,7 @@ from l2l.prompts import (
     EXACT_PARAGRAPH_RULE_TEXT,
     FLUENCY_SECTION_TEXT,
     GENERIC_SOURCE_GUIDANCE_TEXT,
+    GLOSSARY_ENTRY_LIMIT_RULE_TEXT,
     GLOSSARY_EXTRACTION_INSTRUCTION_TEXT,
     HONORIFICS_GUIDANCE_TEXTS,
     JAPANESE_SOURCE_GUIDANCE_TEXT,
@@ -180,14 +182,24 @@ def test_glossary_extraction_instruction_joins_script_guidance() -> None:
     )
     assert rendered.startswith(settings.glossary_extraction_instruction)
     assert rendered != settings.glossary_extraction_instruction
-    assert (
-        glossary_extraction_instruction_with(
-            settings.glossary_extraction_instruction,
-            "Hello, Nanjing.",
-            parse_target_language("French"),
-        )
-        == settings.glossary_extraction_instruction
+    assert glossary_extraction_instruction_with(
+        settings.glossary_extraction_instruction,
+        "Hello, Nanjing.",
+        parse_target_language("French"),
+    ) == "\n".join(
+        (settings.glossary_extraction_instruction, GLOSSARY_ENTRY_LIMIT_RULE_TEXT)
     )
+
+
+def test_glossary_extraction_instruction_bounds_entry_count() -> None:
+    settings = build_settings()
+    rendered = glossary_extraction_instruction_with(
+        settings.glossary_extraction_instruction,
+        "你好南京大观园。",
+        parse_target_language("English"),
+    )
+    assert f"at most {MAXIMUM_GLOSSARY_ENTRIES} entries" in rendered
+    assert "Technique names" in rendered
 
 
 def test_rendered_instruction_has_no_padding_or_blank_gaps() -> None:

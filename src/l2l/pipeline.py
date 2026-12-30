@@ -33,6 +33,7 @@ from l2l.glossary import (
     GlossaryEntry,
     entries_to_json_text,
     extraction_user_message,
+    glossary_extraction_parameters,
     glossary_response_format,
     instruction_with_glossary,
     integrate_glossary_reply,
@@ -1177,7 +1178,12 @@ def run_update_glossary_once(
     state: State,
     update_path: str,
 ) -> IO[Result[ParsedGlossaryReply, TranslationError]]:
-    key, model, parameters = pass_cache_key(run_context, pass_definition, state.text)
+    key, model, resolved_parameters = pass_cache_key(
+        run_context, pass_definition, state.text
+    )
+    # The defaults are program constants, so the cache key over the
+    # resolved settings stays stable.
+    parameters = glossary_extraction_parameters(resolved_parameters)
 
     def storable_reply_text(reply: ParsedGlossaryReply) -> Result[str, CacheMiss]:
         return Ok(reply.text)
